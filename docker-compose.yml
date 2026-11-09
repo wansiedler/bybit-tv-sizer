@@ -22,7 +22,12 @@ services:
       - "${TV_BIND:-127.0.0.1}:${TV_PORT:-8423}:${TV_PORT:-8423}"
     volumes:
       - ./session:/app/session
-    # First run needs a terminal for the Telegram login code:
+    # No tty on purpose. With one, the relay's stdout is a pty and Docker
+    # records none of it: `docker logs` went silent for two and a half days
+    # and 42 restarts, which is how a doubled daily report came to have no
+    # trace to read. PYTHONUNBUFFERED in the Dockerfile keeps the lines
+    # prompt without it.
+    #
+    # The first run still needs a terminal for the Telegram login code, and
+    # that run brings its own:
     #   docker compose run --rm relay python relay.py --check
-    stdin_open: true
-    tty: true
