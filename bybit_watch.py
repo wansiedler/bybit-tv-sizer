@@ -1850,6 +1850,10 @@ async def stats_report(http: httpx.AsyncClient, send_photo, arg: str = "") -> st
 # When the day's summary goes out, local time. Empty disables it.
 DAILY_AT = os.getenv("DAILY_REPORT_AT", "23:30")
 
+# A day's wait that ends with less than this still to run did not end on
+# time: the clocks drifted and we woke early. See daily_poll.
+WOKE_EARLY = 600.0
+
 
 def seconds_until(at: str, now: datetime | None = None) -> float:
     """Seconds to the next `HH:MM` in local time; a day when it just passed."""
@@ -1970,6 +1974,15 @@ async def daily_poll(http: httpx.AsyncClient, send) -> None:
     log.info("daily summary at %s", DAILY_AT)
     while True:
         await asyncio.sleep(seconds_until(DAILY_AT))
+        # asyncio.sleep counts on the monotonic clock while seconds_until
+        # reads the wall clock, and the two drift apart: on 10.11 and 11.11
+        # the day's sleep ended 9 and 18 seconds BEFORE the minute it aimed
+        # at. `target <= now` stayed false, so seconds_until handed back
+        # those few seconds instead of a day, the loop re-armed for the same
+        # minute, and the summary went out twice. Waking early costs another
+        # sleep, not another summary.
+        while (left := seconds_until(DAILY_AT)) < WOKE_EARLY:
+            await asyncio.sleep(left)
         try:
             await send(await daily_figures(http))
         except asyncio.CancelledError:

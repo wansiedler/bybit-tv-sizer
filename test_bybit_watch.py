@@ -4055,18 +4055,50 @@ def test_the_summary_goes_out_at_its_hour(keyed, monkeypatch):
             raise asyncio.CancelledError
 
     monkeypatch.setattr(bybit_watch.asyncio, "sleep", once)
-    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 42.0)
+    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 3600.0)
     monkeypatch.setattr(bybit_watch, "daily_figures", lambda http: _said("📊 день"))
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(bybit_watch.daily_poll(FakeHTTP(), out.send))
 
     assert out.sent == ["📊 день"]
-    assert slept[0] == 42.0
+    assert slept[0] == 3600.0
 
 
 async def _said(text):
     return text
+
+
+def test_waking_early_costs_a_sleep_and_not_a_second_summary(keyed, monkeypatch):
+    """10. and 11.11.2026: the summary arrived at 23:29 and again at 23:30.
+
+    asyncio.sleep counts on the monotonic clock, seconds_until reads the wall
+    clock, and the two had drifted 18 seconds apart. The day's sleep ended
+    before 23:30, so `target <= now` was false and seconds_until handed back
+    those 18 seconds rather than a day: the loop re-armed for the very minute
+    it had just reported on.
+    """
+    out = Recorder()
+    slept = []
+    # A day's wait that ends 17.8s early, the remainder, then tomorrow.
+    waits = iter([86_398.6, 17.8, 86_400.0, 86_400.0])
+
+    async def record(seconds):
+        slept.append(seconds)
+        if len(slept) > 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(bybit_watch.asyncio, "sleep", record)
+    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: next(waits))
+    monkeypatch.setattr(bybit_watch, "daily_figures", lambda http: _said("📊 день"))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(bybit_watch.daily_poll(FakeHTTP(), out.send))
+
+    # The day, the drift it woke early by, then tomorrow -- and one summary
+    # between the second sleep and the third, not one after each.
+    assert slept == [86_398.6, 17.8, 86_400.0]
+    assert out.sent == ["📊 день"], "one summary a day, not one a minute"
 
 
 def test_a_failed_summary_does_not_end_the_loop(keyed, monkeypatch, caplog):
@@ -4082,7 +4114,7 @@ def test_a_failed_summary_does_not_end_the_loop(keyed, monkeypatch, caplog):
         raise OSError("bybit is away")
 
     monkeypatch.setattr(bybit_watch.asyncio, "sleep", twice)
-    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 1.0)
+    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 3600.0)
     monkeypatch.setattr(bybit_watch, "daily_figures", explode)
 
     with caplog.at_level("ERROR", logger="relay.bybit"), pytest.raises(asyncio.CancelledError):
@@ -4101,7 +4133,7 @@ def test_a_cancelled_summary_stops_rather_than_being_swallowed(keyed, monkeypatc
         raise asyncio.CancelledError
 
     monkeypatch.setattr(bybit_watch.asyncio, "sleep", no_wait)
-    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 0.0)
+    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 3600.0)
     monkeypatch.setattr(bybit_watch, "daily_figures", cancelled)
 
     with pytest.raises(asyncio.CancelledError):
