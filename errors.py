@@ -56,6 +56,26 @@ def reason(record: logging.LogRecord) -> str:
         return f"{record.name}:<unformattable>"
 
 
+def named(exc: BaseException) -> str:
+    """The exception in one line, and never an empty one.
+
+    `str(httpx.ReadTimeout())` is the empty string. Through the Bot API
+    outage of 18.11.2026 every report of it therefore reached the chat as
+    "getUpdates failed — " with nothing after the dash: a dash where the
+    reason should be. An exception that says nothing is named by its class
+    instead, the way the last line of the traceback names it.
+    """
+    text = str(exc)
+    if text:
+        return text
+    kind = type(exc)
+    # builtins.ValueError reads worse than ValueError, and the module tells
+    # the reader nothing they did not already know.
+    if kind.__module__ in ("builtins", "__main__"):
+        return kind.__qualname__
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
 def describe(record: logging.LogRecord) -> str:
     """The line that goes to the chat: the fault, and where it came from."""
     try:
@@ -66,7 +86,7 @@ def describe(record: logging.LogRecord) -> str:
     if record.exc_info and record.exc_info[1] is not None:
         # The exception itself, not its traceback — one line that names the
         # thing, where the log keeps the full story.
-        text = f"{text} — {record.exc_info[1]}"
+        text = f"{text} — {named(record.exc_info[1])}"
     text = " ".join(text.split())
     if len(text) > MAX_LEN:
         text = text[: MAX_LEN - 1] + "…"
