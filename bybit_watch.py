@@ -2539,23 +2539,43 @@ def risk_base(depo: float) -> float:
     return depo
 
 
-async def entry_fee(http: httpx.AsyncClient, symbol: str) -> float | None:
+@dataclass(frozen=True)
+class EntryFee:
+    """What the opening fills were billed, and whether they rested.
+
+    `maker` is None when the fills disagree: a part that rested and a part
+    that crossed are one entry billed two ways, and neither word is true of
+    it.
+    """
+
+    paid: float
+    maker: bool | None
+
+
+async def entry_fee(http: httpx.AsyncClient, symbol: str) -> EntryFee | None:
     """Fees paid on the fills that just opened the position, best-effort.
 
     The position list carries no fees; the execution log does, per fill. The
     watcher notices a position within one poll of its fill, so summing the
     fees of the last minute's executions covers the entry — a limit order
     that keeps filling later will simply show the fees paid so far.
+
+    None when no fill is on record, never zero: 10.12.2026 a maker entry on
+    CLUSDT was billed nothing at all, and a figure of zero that means "free"
+    must not read the same as one that means "nothing to go on".
     """
     try:
         result = await _get(
             http, "/v5/execution/list", {"category": "linear", "symbol": symbol, "limit": "50"}
         )
         cutoff = time.time() * 1000 - 60_000
-        return sum(
-            float(row.get("execFee") or 0)
-            for row in result.get("list", [])
-            if float(row.get("execTime") or 0) >= cutoff
+        fills = [row for row in result.get("list", []) if float(row.get("execTime") or 0) >= cutoff]
+        if not fills:
+            return None
+        rested = {bool(row.get("isMaker")) for row in fills}
+        return EntryFee(
+            sum(float(row.get("execFee") or 0) for row in fills),
+            rested.pop() if len(rested) == 1 else None,
         )
     # Deliberately broad: a fee figure is garnish on the entry notice.
     except Exception:  # noqa: BLE001
@@ -3004,7 +3024,10 @@ async def _entry_notice(
     """The entry notice with exits, fees and warnings, plus its chart."""
     fee = await entry_fee(http, symbol)
     depo = await equity(http)
-    fees = 2 * (fee or TAKER_FEE * now.value)
+    # `fee or ...` would read a real zero as "unknown" and charge the exits
+    # a taker fee the exchange never took — 66$ on the 60,001$ maker entry
+    # of 10.12.2026, off both the stop and the target.
+    fees = 2 * (fee.paid if fee is not None else TAKER_FEE * now.value)
     rr = None
     if now.stop_loss is not None and now.take_profit is not None:
         rr = abs(now.take_profit - now.price) / abs(now.price - now.stop_loss)
@@ -3012,11 +3035,11 @@ async def _entry_notice(
     at_sl, target, exits = _exit_lines(now, fees, depo)
     if exits:
         line += "\n" + "\n".join(exits)
-    if fee:
+    if fee is not None:
         # Named at the moment it is paid: 97% of entries on this account are
         # billed taker, which is 2.75x the maker rate the ladder assumes.
-        word = fee_word(fee, now.value)
-        line += f"\nfees{_sig2(fee)}" + (f" ({word})" if word else "")
+        word = _billed(fee, now.value)
+        line += f"\nfees{_sig2(fee.paid)}" + (f" ({word})" if word else "")
     # What the position has cost to enter so far, so the next add reports
     # its own cost rather than this one again. From the same source the add
     # measures against: `fee` above is only the last minute's fills, and an
@@ -3035,13 +3058,13 @@ async def _entry_notice(
         breakeven=breakeven_price(
             now.side,
             now.price,
-            entry_fee_per_unit=fee / now.size if fee and now.size else None,
+            entry_fee_per_unit=fee.paid / now.size if fee is not None and now.size else None,
         ),
         entry_note=(
             f"{_val(now.value)}$"
             + (f" ({now.value / depo * 100:.1f}% depo)" if depo else "")
             + (f" | RR {rr:.2f}" if rr is not None else "")
-            + (f" | fee {fee:.2f}" if fee else "")
+            + (f" | fee {fee.paid:.2f}" if fee is not None else "")
         ),
         tp_note=tp_note,
         sl_note=sl_note,
@@ -3166,6 +3189,20 @@ def fee_word(paid: float, notional: float) -> str:
     near = min((MAKER_FEE, "maker"), (TAKER_FEE, "taker"), key=lambda f: abs(rate - f[0]))
     # Something neither rate explains is not worth naming wrongly.
     return f"{near[1]} {rate * 100:.3f}%" if abs(rate - near[0]) < near[0] * 0.3 else ""
+
+
+def _billed(fee: EntryFee, notional: float) -> str:
+    """How the entry was billed: the rate names it, or the fills do.
+
+    A fee of zero matches no rate, and on this account it is a real answer
+    rather than a missing one: the fills say which side of the book they
+    rested on. A fee that is simply neither rate stays unnamed, as before —
+    the fills must not talk over a verdict the rate already gave.
+    """
+    word = fee_word(fee.paid, notional)
+    if word or fee.paid != 0 or fee.maker is None:
+        return word
+    return f"{'maker' if fee.maker else 'taker'} 0.000%"
 
 
 async def _added_notice(http: httpx.AsyncClient, symbol: str, was: Position, now: Position) -> str:

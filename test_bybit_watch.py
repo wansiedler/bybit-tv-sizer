@@ -1615,6 +1615,81 @@ def test_the_entry_notice_says_maker_when_it_rested(keyed):
     assert "fees3.75 (maker 0.020%)" in out.sent[0]
 
 
+def test_a_zero_fee_is_reported_rather_than_hidden(keyed):
+    """10.12.2026: a 60,001$ maker entry on CLUSDT was billed nothing.
+
+    The notice said nothing about it, because a fee of zero is falsy and the
+    line was written only when there was a figure. Zero is a figure, and on
+    a maker fill it is the one worth seeing.
+    """
+    http, out = FakeHTTP(), Recorder()
+    http.position_pages = [[row(tp="0.2621", sl="0.15")]]
+    import time
+
+    now_ms = int(time.time() * 1000)
+    http.exec_rows = [{"execFee": "0", "execTime": str(now_ms), "isMaker": True}]
+
+    asyncio.run(bybit_watch.tick(http, {}, out.send, out.speak, out.send_photo))
+
+    assert "fees0.00 (maker 0.000%)" in out.sent[0]
+
+
+def test_a_zero_fee_does_not_cost_the_exits_a_taker_guess(keyed):
+    """The exits were charged a fee the exchange never took.
+
+    `fee or TAKER_FEE * value` reads a real zero as "unknown" and falls
+    through to the guess. On the 60,001$ entry of 10.12.2026 that is 66$
+    subtracted from both the stop and the target, on a fill that cost 0.
+    """
+    http, out = FakeHTTP(), Recorder()
+    http.position_pages = [[row(tp="0.2621", sl="0.15")]]
+    import time
+
+    http.exec_rows = [{"execFee": "0", "execTime": str(int(time.time() * 1000)), "isMaker": True}]
+
+    asyncio.run(bybit_watch.tick(http, {}, out.send, out.speak, out.send_photo))
+
+    assert "sl0.15:<b>-1,399.50</b>\ntp0.2621:<b>+11,566.13</b>" in out.sent[0]
+
+
+def test_fills_that_disagree_on_the_rate_name_none(keyed):
+    """Half rested and half crossed: neither word is true of the entry."""
+    http, out = FakeHTTP(), Recorder()
+    http.position_pages = [[row(tp="0.2621", sl="0.15")]]
+    import time
+
+    now_ms = int(time.time() * 1000)
+    http.exec_rows = [
+        {"execFee": "0", "execTime": str(now_ms), "isMaker": True},
+        {"execFee": "0", "execTime": str(now_ms), "isMaker": False},
+    ]
+
+    asyncio.run(bybit_watch.tick(http, {}, out.send, out.speak, out.send_photo))
+
+    assert "fees0.00" in out.sent[0]
+    assert "maker" not in out.sent[0]
+    assert "taker" not in out.sent[0]
+
+
+def test_no_fill_on_record_leaves_the_fee_line_out(keyed):
+    """Nothing to go on is not the same as nothing paid.
+
+    A fill older than the minute the entry looks at, or a position the log
+    has forgotten, must not be reported as a free entry.
+    """
+    http, out = FakeHTTP(), Recorder()
+    http.position_pages = [[row(tp="0.2621", sl="0.15")]]
+    import time
+
+    http.exec_rows = [{"execFee": "9.99", "execTime": str(int(time.time() * 1000) - 600_000)}]
+
+    asyncio.run(bybit_watch.tick(http, {}, out.send, out.speak, out.send_photo))
+
+    assert "fees" not in out.sent[0]
+    # The taker guess still pays for the exits, as it did before.
+    assert "sl0.15:<b>-1,420.13</b>" in out.sent[0]
+
+
 def test_tick_reports_the_take_target_as_a_share_of_equity(keyed):
     http, out = FakeHTTP(), Recorder()
     # Clean numbers: 0.1 to the TP on 115661.3 coins = 11,566.13 USDT gross.
