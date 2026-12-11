@@ -1716,6 +1716,21 @@ def test_entry_fee_swallows_api_errors(keyed, caplog):
     assert "no entry fee" in caplog.text
 
 
+def test_entry_order_type_swallows_api_errors(keyed, caplog):
+    """An outage costs the notice a word, never the notice."""
+    import time as _time
+
+    class Refusing(FakeHTTP):
+        async def get(self, url, headers=None, timeout=None):
+            raise OSError("bybit down")
+
+    with caplog.at_level("ERROR", logger="relay.bybit"):
+        asked = bybit_watch.entry_order_type(Refusing(), "CLUSDT", int(_time.time() * 1000), "long")
+        assert asyncio.run(asked) == ""
+
+    assert "no entry order type" in caplog.text
+
+
 def test_tick_sends_an_entry_chart_when_candles_exist(keyed):
     http, out = FakeHTTP(), Recorder()
     http.position_pages = [[row(tp="0.19", sl="0.15")]]
@@ -1750,7 +1765,7 @@ def test_tick_sends_a_close_chart_with_the_pnl_caption(keyed):
 
     asyncio.run(bybit_watch.tick(http, {"FARTCOINUSDT": LONG}, out.send, out.speak, out.send_photo))
 
-    assert out.photos == ["💸<b>+512.30</b>·📈FARTCOIN (fees 0.15)"]
+    assert out.photos == ["💸<b>+512.30</b>·📈FARTCOIN (fees 0.15 (? entry 0.073, ? exit 0.078))"]
     assert out.sent == []
     assert out.spoken == ["Fartcoin long closed, profit 512"]
 
@@ -1980,7 +1995,14 @@ def test_positions_reads_tp_and_sl(keyed):
     assert got["FARTCOINUSDT"].stop_loss == 0.15
 
 
-def closed(pnl="512.3", entry="0.16", exit_price="0.17", open_fee="0.073", close_fee="0.078"):
+def closed(
+    pnl="512.3",
+    entry="0.16",
+    exit_price="0.17",
+    open_fee="0.073",
+    close_fee="0.078",
+    orderType="",
+):
     import time as _time
 
     return {
@@ -1991,7 +2013,51 @@ def closed(pnl="512.3", entry="0.16", exit_price="0.17", open_fee="0.073", close
         "avgExitPrice": exit_price,
         "openFee": open_fee,
         "closeFee": close_fee,
+        "orderType": orderType,
     }
+
+
+def test_the_close_notice_says_which_order_paid_which_half(keyed):
+    """11.12.2026: a CL trade paid 0.00 to enter and 0.63 to leave.
+
+    The notice summed them into "fees 0.63", which reads as one charge at
+    one rate. The limit that rested cost nothing and the market that
+    crossed cost all of it, and that is the difference between the two
+    ways out.
+    """
+    import time as _time
+
+    http, out = FakeHTTP(), Recorder()
+    http.position_pages = [[]]
+    http.pnl_rows = [closed(open_fee="0", close_fee="0.63", orderType="Market") | {"orderId": "o1"}]
+    http.history_rows = [{"createType": "CreateByUser", "stopOrderType": ""}]
+    now_ms = int(_time.time() * 1000)
+    # execType=Trade: the opening fills, as the real log separates them.
+    http.trade_rows = [
+        {"side": "Buy", "orderType": "Limit", "execFee": "0", "execTime": str(now_ms)}
+    ]
+    opened = replace(LONG, created_ms=now_ms)
+
+    asyncio.run(
+        bybit_watch.tick(http, {"FARTCOINUSDT": opened}, out.send, out.speak, out.send_photo)
+    )
+
+    assert "(fees 0.63 (limit entry 0.00, market manual 0.63))" in out.sent[0]
+
+
+def test_an_entry_the_log_cannot_reach_is_marked_not_guessed(keyed):
+    """A position older than the execution log has no opening type on record.
+
+    The fee is still exact — it comes from the closed-pnl record — so the
+    figure is reported and only the type is left open.
+    """
+    http, out = FakeHTTP(), Recorder()
+    http.position_pages = [[]]
+    http.pnl_rows = [closed(orderType="Market")]
+
+    asyncio.run(bybit_watch.tick(http, {"FARTCOINUSDT": LONG}, out.send, out.speak, out.send_photo))
+
+    assert "(fees 0.15 (? entry 0.073, market exit 0.078))" in out.sent[0]
 
 
 def test_closed_record_retries_until_bybit_writes_it(keyed, monkeypatch):
@@ -2048,7 +2114,7 @@ def test_tick_reports_pnl_on_a_close(keyed):
 
     asyncio.run(bybit_watch.tick(http, {"FARTCOINUSDT": LONG}, out.send, out.speak, out.send_photo))
 
-    assert out.sent == ["💸<b>+512.30</b>·📈FARTCOIN (fees 0.15)"]
+    assert out.sent == ["💸<b>+512.30</b>·📈FARTCOIN (fees 0.15 (? entry 0.073, ? exit 0.078))"]
     assert out.spoken == ["Fartcoin long closed, profit 512"]
 
 
@@ -2061,7 +2127,9 @@ def test_tick_close_reports_the_pnl_as_a_share_of_equity(keyed):
 
     asyncio.run(bybit_watch.tick(http, {"FARTCOINUSDT": LONG}, out.send, out.speak, out.send_photo))
 
-    assert out.sent == ["💸<b>+512.30</b>=<b>10,000.00$</b>(+5.12%)·📈FARTCOIN·manual (fees 0.15)"]
+    assert out.sent == [
+        "💸<b>+512.30</b>=<b>10,000.00$</b>(+5.12%)·📈FARTCOIN·manual (fees 0.15 (? entry 0.073, ? manual 0.078))"
+    ]
 
 
 def test_tick_close_links_the_figure_at_the_journal_row(keyed, monkeypatch):
@@ -2082,7 +2150,7 @@ def test_tick_close_links_the_figure_at_the_journal_row(keyed, monkeypatch):
 
     assert out.sent == [
         '💸<b>+512.30</b>=<a href="https://docs.google.com/d/x/edit#gid=7&range=A42">'
-        "<b>10,000.00$</b>(+5.12%)</a>·📈FARTCOIN·manual (fees 0.15)"
+        "<b>10,000.00$</b>(+5.12%)</a>·📈FARTCOIN·manual (fees 0.15 (? entry 0.073, ? manual 0.078))"
     ]
 
 
@@ -2102,7 +2170,9 @@ def test_tick_close_stays_unlinked_when_the_journal_refuses(keyed, monkeypatch):
 
     asyncio.run(bybit_watch.tick(http, {"FARTCOINUSDT": LONG}, out.send, out.speak, out.send_photo))
 
-    assert out.sent == ["💸<b>+512.30</b>=<b>10,000.00$</b>(+5.12%)·📈FARTCOIN·manual (fees 0.15)"]
+    assert out.sent == [
+        "💸<b>+512.30</b>=<b>10,000.00$</b>(+5.12%)·📈FARTCOIN·manual (fees 0.15 (? entry 0.073, ? manual 0.078))"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2985,7 +3055,9 @@ def test_tick_close_subtracts_funding(keyed):
 
     asyncio.run(bybit_watch.tick(http, {"FARTCOINUSDT": aged}, out.send, out.speak, out.send_photo))
 
-    assert out.sent == ["💸<b>+500.00</b>·📈FARTCOIN (fees 0.15, funding 12.30)"]
+    assert out.sent == [
+        "💸<b>+500.00</b>·📈FARTCOIN (fees 0.15 (? entry 0.073, ? exit 0.078), funding 12.30)"
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -3896,7 +3968,9 @@ def test_close_notice_reports_the_whole_position(keyed):
 
     asyncio.run(bybit_watch.tick(http, {"HYPEUSDT": was}, out.send, out.speak, out.send_photo))
 
-    assert out.sent == ["💸<b>+47.94</b>·📈HYPE (fees 29.88) · 2 закрытий"]
+    assert out.sent == [
+        "💸<b>+47.94</b>·📈HYPE (fees 29.88 (? entry 14.94, ? exit 14.94)) · 2 закрытий"
+    ]
 
 
 def test_close_notice_stays_quiet_about_a_position_closed_in_one(keyed):

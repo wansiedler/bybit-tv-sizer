@@ -2326,6 +2326,43 @@ async def accrued_funding(http: httpx.AsyncClient, symbol: str, since_ms: int) -
     return await _logged_fees(http, symbol, "Funding", max(since_ms, now_ms - EXEC_LOG_MS), now_ms)
 
 
+async def entry_order_type(http: httpx.AsyncClient, symbol: str, since_ms: int, side: str) -> str:
+    """ "limit" or "market" for the orders that opened the position; "" when unclear.
+
+    The closed-pnl record names the type of the closing order and says
+    nothing about the opening one. The execution log names both, per fill —
+    within the seven days it reaches, and only while every opening fill
+    agrees. A position filled both ways was opened neither way.
+    """
+    now_ms = int(time.time() * 1000)
+    if not since_ms or since_ms < now_ms - EXEC_LOG_MS:
+        return ""
+    opening = "Buy" if side == "long" else "Sell"
+    try:
+        result = await _get(
+            http,
+            "/v5/execution/list",
+            {
+                "category": "linear",
+                "symbol": symbol,
+                "execType": "Trade",
+                "startTime": str(since_ms),
+                "endTime": str(now_ms),
+                "limit": "100",
+            },
+        )
+        kinds = {
+            str(row.get("orderType") or "").lower()
+            for row in result.get("list") or []
+            if row.get("side") == opening
+        }
+        return kinds.pop() if len(kinds) == 1 else ""
+    # Deliberately broad: the notice goes out named or unnamed, never not at all.
+    except Exception:  # noqa: BLE001
+        log.exception("no entry order type for %s", symbol)
+        return ""
+
+
 async def entry_fee_per_unit(
     http: httpx.AsyncClient, symbol: str, position: Position
 ) -> float | None:
@@ -2980,6 +3017,31 @@ def describe(kind: str, symbol: str, was: Position | None, now: Position | None)
     return f"💸{_arrow(was.side)}{sym}", f"{name} {was.side} closed"
 
 
+def _costs(
+    opened_fee: float,
+    closed_fee: float,
+    funding: float,
+    entry_type: str,
+    exit_type: str,
+    kind: str,
+) -> str:
+    """The cost bracket: the total, then which order paid which half.
+
+    A sum alone says what the trade cost and not where it went. The two
+    halves are billed at different rates by different orders — a limit that
+    rested and a market that crossed — and on 11.12.2026 the same CL trade
+    paid 0.00 to enter and 0.63 to leave. A question mark is a type the log
+    could not reach, never a fee that was not charged: both figures come
+    from the record and are exact.
+    """
+    legs = (
+        f"{entry_type or '?'} entry {_sig2(opened_fee)}, "
+        f"{exit_type or '?'} {kind or 'exit'} {_sig2(closed_fee)}"
+    )
+    text = f"fees {_sig2(opened_fee + closed_fee)} ({legs})"
+    return text + (f", funding {_sig2(funding)}" if funding else "")
+
+
 def _share(amount: float, depo: float | None) -> str:
     """The amount as a signed share of the deposit; nothing without one."""
     return f"({amount / depo * 100:+.2f}%)" if depo else ""
@@ -3124,6 +3186,10 @@ async def _close_notice(
     seen, why = await shooting
     forced = _guard_closed.pop(symbol, "")
     kind = "risk-guard" if forced else await close_kind(http, record)
+    # Which order paid which half: the record names the closing one, the
+    # execution log the opening one.
+    exit_type = str(record.get("orderType") or "").lower()
+    entry_type = await entry_order_type(http, symbol, was.created_ms, was.side)
     entry: dict = {"row": journal_row(symbol, was, record, pnl, depo, forced, kind)}
     # The journal would rather have the chart the trade was actually read on.
     # Without it the row gets the bot's own, exactly as it always has.
@@ -3152,10 +3218,7 @@ async def _close_notice(
     if kind:
         line += f"·{kind}"
     if opened_fee or closed_fee or funding:
-        costs = f"fees {_sig2(opened_fee + closed_fee)}"
-        if funding:
-            costs += f", funding {_sig2(funding)}"
-        line += f" ({costs})"
+        line += f" ({_costs(opened_fee, closed_fee, funding, entry_type, exit_type, kind)})"
     if why:
         # Never a silent downgrade: the row has the drawn chart, not the one
         # the trade was read on, and this is why.
