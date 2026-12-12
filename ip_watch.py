@@ -16,6 +16,7 @@ knocks on the proxy's port and shouts the moment it stops answering.
 """
 
 import asyncio
+import ipaddress
 import logging
 import os
 from urllib.parse import urlparse
@@ -71,10 +72,20 @@ async def reachable(host: str, port: int) -> bool:
 
 
 async def current(http: httpx.AsyncClient) -> str:
-    """The external IPv4 as the world sees it."""
+    """The external IPv4 as the world sees it; a body that is not one raises.
+
+    12.12.2026 the service answered `error code: 502` through the tunnel.
+    Taken on trust, that body became the new "IP": the watcher shouted that
+    the whitelist was stale at 22:25, and shouted again at 22:26 when the
+    service recovered. The address had not moved. An answer that does not
+    parse is no answer, and the caller already treats a failed check as one
+    lost minute rather than news.
+    """
     response = await http.get(URL, timeout=10)
     text: str = response.text
-    return text.strip()
+    ip = text.strip()
+    ipaddress.ip_address(ip)
+    return ip
 
 
 async def _announce_tunnel(up: bool, tunnel: bool | None, send, speak) -> None:

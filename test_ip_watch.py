@@ -65,6 +65,30 @@ def test_current_strips_the_answer():
     assert asyncio.run(ip_watch.current(as_client(FakeHTTP(["1.2.3.4\n"])))) == "1.2.3.4"
 
 
+def test_an_answer_that_is_not_an_address_is_refused():
+    """12.12.2026: the service answered `error code: 502` through the tunnel.
+
+    The body was taken on trust and became the new "IP", so the watcher
+    shouted that the whitelist was stale at 22:25 and shouted again at
+    22:26 when the service recovered. The address never changed.
+    """
+    attempt = ip_watch.current(as_client(FakeHTTP(["error code: 502"])))
+
+    with pytest.raises(ValueError):
+        asyncio.run(attempt)
+
+
+def test_a_bad_answer_costs_a_check_not_the_known_address(monkeypatch, caplog):
+    """A refused body leaves the known address alone, so no alarm goes out."""
+    out, naps = Recorder(), list[float]()
+
+    with caplog.at_level("ERROR", logger="relay.ip"):
+        run_poll(FakeHTTP(["1.2.3.4", "error code: 502", "1.2.3.4"]), out, monkeypatch, naps)
+
+    assert "ip check failed" in caplog.text
+    assert out.sent == []
+
+
 def test_poll_stays_quiet_while_the_ip_holds(monkeypatch):
     out, naps = Recorder(), list[float]()
 
