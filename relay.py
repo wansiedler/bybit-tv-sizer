@@ -25,6 +25,7 @@ import bybit_watch
 import commands
 import errors
 import ip_watch
+import pool
 import sheets
 import sizer
 import speaker
@@ -545,7 +546,10 @@ async def run() -> None:
     # a rejected login, a speaker port already taken — must still close the
     # client and the audio server rather than leak both.
     try:
-        async with httpx.AsyncClient() as http:
+        # Not the client itself but a holder that replaces it: the pool this
+        # relay shares between every watcher wedged on 21.12.2026 and stayed
+        # wedged. Everything downstream only ever calls get and post.
+        async with pool.Renewing() as http:
             stats = commands.Stats()
             _register_listeners(client, http, stats)
 
