@@ -683,7 +683,7 @@ jobs:
       #   gh variable set ENABLE_CODE_SCANNING --body true
       # The trivy-report artifact above carries the same SARIF either way.
       - name: Upload SARIF to GitHub Security
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370   # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3   # v4
         if: ${{ always() && !env.ACT && vars.ENABLE_CODE_SCANNING == 'true' }}
         continue-on-error: true
         with:
@@ -1221,7 +1221,7 @@ jobs:
 
       - name: SonarQube scan
         if: ${{ env.SONAR_TOKEN != '' && !env.ACT }}
-        uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9   # v8.3.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16   # v8.5.1
 
       # The scanner returns as soon as the upload lands; the verdict is computed
       # server-side afterwards. Without this step the job goes green while the
