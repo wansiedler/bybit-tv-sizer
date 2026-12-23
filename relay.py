@@ -16,6 +16,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 import httpx
 from dotenv import load_dotenv
@@ -548,8 +549,11 @@ async def run() -> None:
     try:
         # Not the client itself but a holder that replaces it: the pool this
         # relay shares between every watcher wedged on 21.12.2026 and stayed
-        # wedged. Everything downstream only ever calls get and post.
-        async with pool.Renewing() as http:
+        # wedged. Everything downstream only ever calls get and post, which
+        # is what the cast tells the type checkers — the same bargain the
+        # tests strike with their fakes.
+        async with pool.Renewing() as holder:
+            http = cast(httpx.AsyncClient, holder)
             stats = commands.Stats()
             _register_listeners(client, http, stats)
 
