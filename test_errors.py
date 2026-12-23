@@ -3,6 +3,7 @@
 import asyncio
 import logging
 
+import httpx
 import pytest
 
 import errors
@@ -47,6 +48,34 @@ def test_the_exception_is_named_but_its_traceback_is_not():
 
     assert line == "⛔️ relay.sheets: trim failed — bybit /v5/order/create: 110007 ab not enough"
     assert "Traceback" not in line
+
+
+def test_an_exception_with_nothing_to_say_is_named_by_its_class():
+    """18.11.2026: the Bot API was 502 for an hour and the chat said nothing.
+
+    Every report read "getUpdates failed — " and stopped there, because
+    `str(httpx.ReadTimeout())` is the empty string. The dash promised a
+    reason and then withheld it; the class name is the reason.
+    """
+    exc = httpx.ReadTimeout("")
+    line = errors.describe(
+        record(name="relay.commands", msg="getUpdates failed", exc=(type(exc), exc, None))
+    )
+
+    assert line == "⛔️ relay.commands: getUpdates failed — httpx.ReadTimeout"
+
+
+def test_a_builtin_is_named_without_its_module():
+    """A module named builtins reads worse than nothing and says no more."""
+    exc = TimeoutError()
+    line = errors.describe(record(msg="sheets gave up", exc=(type(exc), exc, None)))
+
+    assert line == "⛔️ relay.sheets: sheets gave up — TimeoutError"
+
+
+def test_an_exception_that_speaks_is_quoted_rather_than_named():
+    """The class adds nothing once the exception has said what went wrong."""
+    assert errors.named(ValueError("110007 not enough margin")) == "110007 not enough margin"
 
 
 def test_a_huge_message_is_cut_to_a_readable_length():

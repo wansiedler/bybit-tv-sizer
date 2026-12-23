@@ -264,10 +264,47 @@ def test_playwright_browser_attaches_over_cdp(monkeypatch):
     module = types.SimpleNamespace(
         sync_playwright=lambda: types.SimpleNamespace(start=lambda: FakePlay())
     )
+    monkeypatch.setattr(tv_capture, "_PLAY", None)
     monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
     monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
     assert tv_capture._playwright_browser("http://127.0.0.1:9222") == "browser"
     assert attached["url"] == "http://127.0.0.1:9222"
+
+
+def test_playwright_starts_once_and_the_second_attach_reuses_it(monkeypatch):
+    """02.12.2026: every shot said "use the Async API instead" until restart.
+
+    A browser that goes away sends `shot` through `forget` and one reconnect,
+    and the reconnect used to start Playwright a second time on the worker
+    thread. The first one is still alive on that thread, and its loop stays
+    marked as running while the greenlet sits suspended, so Playwright
+    refuses — and then refuses every later shot too, because the handle it
+    would have filled in stays empty.
+    """
+    starts = []
+
+    class FakeChromium:
+        def __init__(self, mine):
+            self._mine = mine
+
+        def connect_over_cdp(self, url):
+            return f"browser {self._mine}"
+
+    class FakePlay:
+        def __init__(self):
+            starts.append(self)
+            self.chromium = FakeChromium(len(starts))
+
+    module = types.SimpleNamespace(sync_playwright=lambda: types.SimpleNamespace(start=FakePlay))
+    monkeypatch.setattr(tv_capture, "_PLAY", None)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+
+    first = tv_capture._playwright_browser("http://127.0.0.1:9222")
+    second = tv_capture._playwright_browser("http://127.0.0.1:9222")
+
+    assert len(starts) == 1
+    assert first == second == "browser 1"
 
 
 class Gone:

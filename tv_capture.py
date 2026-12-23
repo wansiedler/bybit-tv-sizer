@@ -264,17 +264,32 @@ def launch_chrome(popen=subprocess.Popen, alive=cdp_alive, sleep=time.sleep) -> 
     raise Unavailable("Chrome would not start on the TradingView profile")
 
 
+_PLAY = None
+
+
 def _playwright_browser(cdp_url: str):
     """Attach to the running Chrome over CDP.
 
     Chrome's own `--screenshot` is useless here: on a logged-in layout the
     quote websocket never goes idle, so `--virtual-time-budget` never expires
     and it hangs forever. CDP has no such idea and simply takes the picture.
-    """
-    from playwright.sync_api import sync_playwright
 
-    play = sync_playwright().start()
-    return play.chromium.connect_over_cdp(cdp_url)
+    Playwright itself is started once and kept. 02.12.2026: a browser that
+    went away sent `shot` through its one reconnect, the reconnect started
+    Playwright a second time on the worker thread, and that raised "It looks
+    like you are using Playwright Sync API inside the asyncio loop" — which
+    then went out to the chat in place of every chart for two hours. The
+    first Playwright is still alive on that thread, and the sync API leaves
+    its loop marked as running while the greenlet sits suspended, so a
+    second start is refused. Attaching again over the one we have is what a
+    reconnect actually needs, and it stops leaking a driver process per try.
+    """
+    global _PLAY
+    if _PLAY is None:
+        from playwright.sync_api import sync_playwright
+
+        _PLAY = sync_playwright().start()
+    return _PLAY.chromium.connect_over_cdp(cdp_url)
 
 
 class Shooter:

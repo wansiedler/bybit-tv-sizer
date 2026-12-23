@@ -46,12 +46,17 @@ class FakeHTTP:
         self.called: list[str] = []
         # (chat_id, text) for every message, so routing can be read off it.
         self.sent_to: list[tuple[object, object]] = []
+        self.closed = False
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *exc):
         return False
+
+    async def aclose(self):
+        """The relay now holds the client through pool.Renewing, which closes it."""
+        self.closed = True
 
     async def post(self, url, json=None, data=None, files=None, timeout=None):
         if self._post_error is not None:

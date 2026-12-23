@@ -227,3 +227,21 @@ def test_the_startup_script_finds_compose_either_way():
     assert '"$docker" compose version' in script  # the plugin
     assert "docker-compose" in script  # the standalone
     assert 'exec "${compose[@]}" up -d' in script
+
+
+def test_the_relay_container_has_no_tty():
+    """09.11.2026: the daily report arrived twice, with no log to read it in.
+
+    `tty: true` makes the relay's stdout a pty, and Docker records nothing
+    that goes to one: two and a half days and 42 restarts left no trace at
+    all. PYTHONUNBUFFERED in the Dockerfile is what keeps the lines prompt.
+    The tty was only ever for the first interactive login, and that run
+    brings its own terminal.
+    """
+    compose = (REPO / "docker-compose.yml").read_text()
+
+    assert "tty: true" not in compose, "the relay's log goes to a pty again"
+    assert "stdin_open: true" not in compose
+    # The interactive login must still be documented, or the next first run
+    # has no way in.
+    assert "run --rm relay python relay.py --check" in compose

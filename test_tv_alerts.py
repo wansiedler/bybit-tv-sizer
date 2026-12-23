@@ -164,7 +164,7 @@ def test_pump_announces_and_speaks():
 
     drive(["CL broke 92"], out)
 
-    assert out.sent == ["🔔 TV: CL broke 92"]
+    assert out.sent == ["CL broke 92"]
     assert out.spoken == ["CL broke 92"]
 
 
@@ -175,7 +175,7 @@ def test_pump_survives_a_failing_send(caplog):
     with caplog.at_level("ERROR", logger="relay.tv"):
         drive(["first", "second"], out)
 
-    assert out.sent == ["🔔 TV: second"]  # the first failed, the loop lived
+    assert out.sent == ["second"]  # the first failed, the loop lived
     assert "could not announce" in caplog.text
 
 
@@ -203,21 +203,93 @@ def test_pump_lets_cancellation_through():
 @pytest.mark.parametrize(
     ("text", "price", "line", "spoken"),
     [
-        ("ETHUSDT.P Crossing 2,440.85", 2500.0, "ETH 📉 2,440.85, TV", "Ethereum down, 2440, TV"),
-        ("ETHUSDT.P Crossing 2,440.85", 2400.0, "ETH 📈 2,440.85, TV", "Ethereum up, 2440, TV"),
-        ("ETHUSDT.P Crossing 2,440.85", None, "ETH 2,440.85, TV", "Ethereum, 2440, TV"),
-        ("BTCUSDT Crossing Up 76,893.7", None, "BTC 📈 76,893.7, TV", "Bitcoin up, 76900, TV"),
-        ("op Crossing down 0.1027", None, "OP 📉 0.1027, TV", "Optimism down, 0.103, TV"),
+        ("ETHUSDT.P Crossing 2,440.85", 2500.0, "ETH 📉 2,440", "Ethereum down, 2440"),
+        ("ETHUSDT.P Crossing 2,440.85", 2400.0, "ETH 📈 2,440", "Ethereum up, 2440"),
+        ("ETHUSDT.P Crossing 2,440.85", None, "ETH 2,440", "Ethereum, 2440"),
+        ("BTCUSDT Crossing Up 76,893.7", None, "BTC 📈 76,893", "Bitcoin up, 76900"),
+        ("op Crossing down 0.1027", None, "OP 📉 0.1027", "Optimism down, 0.103"),
     ],
 )
 def test_format_alert_compacts_crossings(text, price, line, spoken):
     assert tv_alerts.format_alert(text, price) == (line, spoken)
 
 
+# --- cents on a four-figure price ------------------------------------------
+#
+# 04.11.2026: "BTC 📈 78,787.0" — a tenth of a dollar on seventy-eight
+# thousand, two characters that say nothing and crowd the number that does.
+
+
+@pytest.mark.parametrize(
+    ("level", "shown"),
+    [
+        ("78,787.90", "78,787"),  # cents on BTC: gone
+        ("78,787.0", "78,787"),
+        ("1,000.5", "1,000"),  # exactly at the threshold
+        ("999.99", "999.99"),  # just below it: every digit kept
+        ("0.1027", "0.1027"),  # a cheap coin is all fraction
+        ("78,787", "78,787"),  # nothing to drop
+    ],
+)
+def test_a_big_price_loses_its_fraction(level, shown):
+    assert tv_alerts._whole(level) == shown
+
+
+def test_a_level_that_is_not_a_number_is_left_alone():
+    """The regex admits a lone comma; it must not become an int()."""
+    assert tv_alerts._whole(",.5") == ",.5"
+
+
+# --- dominance -------------------------------------------------------------
+#
+# "USDT.D Crossing 6.651%" used to fall through raw: the regex knew .P but
+# not .D, and the trailing percent ended the level where it expected digits.
+
+
+@pytest.mark.parametrize(
+    ("text", "price", "line", "spoken"),
+    [
+        ("USDT.D Crossing 6.651%", None, "USDT.D 6.651%", "Tether dominance, 6.65"),
+        ("BTC.D Crossing Up 58.2%", None, "BTC.D 📈 58.2%", "Bitcoin dominance up, 58.2"),
+        # The percent is stripped before the level is read as a number.
+        ("USDT.D Crossing 6.651%", 7.0, "USDT.D 📉 6.651%", "Tether dominance down, 6.65"),
+        # A dominance quoted without its percent sign is still a dominance.
+        ("btc.d Crossing Down 58.2", None, "BTC.D 📉 58.2", "Bitcoin dominance down, 58.2"),
+    ],
+)
+def test_format_alert_reads_a_dominance(text, price, line, spoken):
+    assert tv_alerts.format_alert(text, price) == (line, spoken)
+
+
+def test_pump_does_not_ask_the_price_of_a_dominance():
+    """Nothing trades USDT.D, so the lookup could only fail — loudly."""
+
+    async def run():
+        queue: asyncio.Queue = asyncio.Queue()
+        out = Recorder()
+        asked = []
+
+        async def price_of(symbol):
+            asked.append(symbol)  # pragma: no cover - the point is it is not called
+            return 1.0
+
+        task = asyncio.create_task(tv_alerts.pump(queue, out.send, out.speak, price_of))
+        await queue.put("USDT.D Crossing 6.651%")
+        while not out.sent:
+            await asyncio.sleep(0)
+        task.cancel()
+        return asked, out
+
+    asked, out = asyncio.run(run())
+
+    assert asked == []
+    assert out.sent == ["USDT.D 6.651%"]
+
+
 def test_format_alert_passes_unknown_shapes_through():
     line, spoken = tv_alerts.format_alert("strategy fired on something")
 
-    assert line == "🔔 TV: strategy fired on something"
+    assert line == "strategy fired on something"
     assert spoken == "strategy fired on something"
 
 
@@ -241,8 +313,8 @@ def test_pump_orients_the_arrow_by_market_price():
     asked, out = asyncio.run(run())
 
     assert asked == ["ETH"]
-    assert out.sent == ["ETH 📉 2,440.85, TV"]
-    assert out.spoken == ["Ethereum down, 2440, TV"]
+    assert out.sent == ["ETH 📉 2,440"]
+    assert out.spoken == ["Ethereum down, 2440"]
 
 
 def test_pump_survives_a_failing_price_lookup(caplog):
@@ -263,7 +335,7 @@ def test_pump_survives_a_failing_price_lookup(caplog):
     with caplog.at_level("ERROR", logger="relay.tv"):
         out = asyncio.run(run())
 
-    assert out.sent == ["ETH 2,440.85, TV"]  # no arrow, alert still delivered
+    assert out.sent == ["ETH 2,440"]  # no arrow, alert still delivered
     assert "price lookup failed" in caplog.text
 
 
@@ -280,7 +352,7 @@ def test_the_same_alert_twice_is_announced_once(caplog):
     with caplog.at_level("INFO", logger="relay.tv"):
         drive(["Тень Binance спот вылезла за Bybit"] * 2, out)
 
-    assert out.sent == ["🔔 TV: Тень Binance спот вылезла за Bybit"]
+    assert out.sent == ["Тень Binance спот вылезла за Bybit"]
     assert out.spoken == ["Тень Binance спот вылезла за Bybit"]
     assert "not repeating" in caplog.text
 
@@ -346,4 +418,4 @@ def test_an_alert_that_never_reached_the_chat_is_not_suppressed():
     drive(["CL broke 92"] * 2, out)
 
     assert out.tries == 2  # the second attempt was made, not skipped
-    assert out.sent == ["🔔 TV: CL broke 92"]  # and it arrived
+    assert out.sent == ["CL broke 92"]  # and it arrived

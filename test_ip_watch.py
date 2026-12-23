@@ -65,6 +65,30 @@ def test_current_strips_the_answer():
     assert asyncio.run(ip_watch.current(as_client(FakeHTTP(["1.2.3.4\n"])))) == "1.2.3.4"
 
 
+def test_an_answer_that_is_not_an_address_is_refused():
+    """12.12.2026: the service answered `error code: 502` through the tunnel.
+
+    The body was taken on trust and became the new "IP", so the watcher
+    shouted that the whitelist was stale at 22:25 and shouted again at
+    22:26 when the service recovered. The address never changed.
+    """
+    attempt = ip_watch.current(as_client(FakeHTTP(["error code: 502"])))
+
+    with pytest.raises(ValueError):
+        asyncio.run(attempt)
+
+
+def test_a_bad_answer_costs_a_check_not_the_known_address(monkeypatch, caplog):
+    """A refused body leaves the known address alone, so no alarm goes out."""
+    out, naps = Recorder(), list[float]()
+
+    with caplog.at_level("ERROR", logger="relay.ip"):
+        run_poll(FakeHTTP(["1.2.3.4", "error code: 502", "1.2.3.4"]), out, monkeypatch, naps)
+
+    assert "ip check failed" in caplog.text
+    assert out.sent == []
+
+
 def test_poll_stays_quiet_while_the_ip_holds(monkeypatch):
     out, naps = Recorder(), list[float]()
 
@@ -149,20 +173,73 @@ def test_proxy_endpoint_is_none_when_the_value_names_no_host(monkeypatch):
     assert ip_watch.proxy_endpoint() is None
 
 
-def test_reachable_finds_a_listening_socket():
+async def fake_proxy(answer: bool | bytes, seen: list[bytes]):
+    """A proxy that records the CONNECT it is asked for, and may not answer."""
+
+    async def serve(reader, writer):
+        seen.append(await reader.readline())
+        if answer is not False:
+            writer.write(answer)
+            await writer.drain()
+        # Without this the server end stays open and wait_closed never returns.
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
+def probe(answer, timeout=0.3):
+    """Ask the watcher about a proxy that answers CONNECT with `answer`."""
+    seen: list[bytes] = []
+
     async def scenario():
-        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
+        server, port = await fake_proxy(answer, seen)
         try:
-            return await ip_watch.reachable("127.0.0.1", port)
+            return await ip_watch.relaying("127.0.0.1", port)
         finally:
             server.close()
             await server.wait_closed()
 
-    assert asyncio.run(scenario()) is True
+    original, ip_watch.TUNNEL_TIMEOUT = ip_watch.TUNNEL_TIMEOUT, timeout
+    try:
+        return asyncio.run(scenario()), seen
+    finally:
+        ip_watch.TUNNEL_TIMEOUT = original
 
 
-def test_reachable_says_no_when_nothing_listens():
+def test_relaying_accepts_a_proxy_that_agrees_to_carry():
+    answered, seen = probe(b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+    assert answered is True
+    assert seen == [f"CONNECT {ip_watch.PROBE} HTTP/1.1\r\n".encode()]
+
+
+def test_relaying_refuses_a_proxy_that_only_accepts_the_socket():
+    """21.12.2026: tinyproxy completed the handshake and carried nothing.
+
+    The old check knocked on the port, heard the knock answered, and stayed
+    quiet for two days while every call through the tunnel died.
+    """
+    answered, seen = probe(False)
+
+    assert answered is False
+    assert seen  # it did accept, and it was asked
+
+
+def test_relaying_refuses_a_proxy_that_says_no():
+    answered, _ = probe(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+
+    assert answered is False
+
+
+def test_relaying_refuses_an_answer_that_is_not_a_status_line():
+    answered, _ = probe(b"\r\n")
+
+    assert answered is False
+
+
+def test_relaying_says_no_when_nothing_listens():
     async def scenario():
         # Bind and drop it: the port is known free, so the connect is refused
         # rather than left hanging.
@@ -170,7 +247,7 @@ def test_reachable_says_no_when_nothing_listens():
         port = server.sockets[0].getsockname()[1]
         server.close()
         await server.wait_closed()
-        return await ip_watch.reachable("127.0.0.1", port)
+        return await ip_watch.relaying("127.0.0.1", port)
 
     assert asyncio.run(scenario()) is False
 
@@ -180,10 +257,10 @@ def _tunnel(monkeypatch, *states):
     monkeypatch.setattr(ip_watch, "PROXY", "http://10.77.0.1:8888")
     answers = list(states)
 
-    async def reachable(host, port):
+    async def relaying(host, port):
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
-    monkeypatch.setattr(ip_watch, "reachable", reachable)
+    monkeypatch.setattr(ip_watch, "relaying", relaying)
 
 
 def test_poll_stays_quiet_while_the_tunnel_holds(monkeypatch):
@@ -237,12 +314,12 @@ def test_poll_says_nothing_on_a_first_check_that_works(monkeypatch):
     assert out.sent == []
 
 
-def test_reachable_lets_cancellation_through(monkeypatch):
+def test_relaying_lets_cancellation_through(monkeypatch):
     async def cancelling(host, port):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(ip_watch.asyncio, "open_connection", cancelling)
 
-    attempt = ip_watch.reachable("10.77.0.1", 8888)
+    attempt = ip_watch.relaying("10.77.0.1", 8888)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(attempt)
