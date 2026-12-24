@@ -7,6 +7,6 @@
 telethon>=1.46.0
 httpx>=0.28.1
 python-dotenv>=1.2.4
-PyChromecast>=14.0.10
+PyChromecast>=14.1.1
 gTTS>=2.5.4
 Pillow>=13.0.0
