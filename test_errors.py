@@ -17,7 +17,9 @@ def record(name="relay.sheets", msg="sheets refused: 403", exc=None):
 #  what counts as the same error                                               #
 # --------------------------------------------------------------------------- #
 def test_the_same_fault_from_the_same_module_is_one_reason():
-    assert errors.reason(record()) == errors.reason(record())
+    first, repeat = record(), record()
+
+    assert errors.reason(first) == errors.reason(repeat)
 
 
 def test_a_different_module_is_a_different_reason():
@@ -177,6 +179,21 @@ def test_an_error_reaches_the_chat():
         return chat.sent
 
     assert asyncio.run(go()) == ["⛔️ relay.sheets: sheets refused: 403"]
+
+
+def test_a_report_in_flight_is_held_until_it_is_sent():
+    """An unreferenced task can be garbage collected before it sends."""
+
+    async def go():
+        chat = Chat()
+        handler = errors.Telegram(asyncio.get_running_loop(), chat.send)
+        handler._spawn("text")
+        held = len(handler._delivering)
+        await asyncio.gather(*handler._delivering)
+        await asyncio.sleep(0)
+        return held, len(handler._delivering), chat.sent
+
+    assert asyncio.run(go()) == (1, 0, ["text"])
 
 
 def test_the_reporter_does_not_report_itself():

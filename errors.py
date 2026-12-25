@@ -145,6 +145,7 @@ class Telegram(logging.Handler):
         super().__init__(level=logging.ERROR)
         self._loop, self._send, self._gate = loop, send, Gate()
         self._sending = False
+        self._delivering: set[asyncio.Task] = set()
 
     def emit(self, record: logging.LogRecord) -> None:
         if self._sending or record.name.startswith("relay.errors"):
@@ -163,7 +164,10 @@ class Telegram(logging.Handler):
             pass
 
     def _spawn(self, text: str) -> None:
-        asyncio.ensure_future(self._deliver(text))
+        # The loop keeps only a weak reference, so an unheld task can vanish mid-send.
+        delivering = asyncio.ensure_future(self._deliver(text))
+        self._delivering.add(delivering)
+        delivering.add_done_callback(self._delivering.discard)
 
     async def _deliver(self, text: str) -> None:
         self._sending = True
