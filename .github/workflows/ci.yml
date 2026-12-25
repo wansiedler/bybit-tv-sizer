@@ -511,7 +511,7 @@ jobs:
       - name: actionlint
         # The action shells out to docker, which act's job containers lack.
         if: ${{ !env.ACT }}
-        uses: devops-actions/actionlint@ec02b36684b2f574f1d219ad0a43b082e46bf3e4   # v0.1.13
+        uses: devops-actions/actionlint@1127887bc5b38beddaafc906b5f293430ef6d255   # v2.0.1
 
       - name: actionlint results to Summary
         if: ${{ always() && !env.ACT }}
@@ -522,7 +522,7 @@ jobs:
               echo "## ❌ actionlint findings"
               echo ""
               echo '```'
-              python3 -c "import json; [print(f\"{e['file']}:{e['line']}: {e['message']}\") for e in json.load(open('$f'))]"
+              python3 -c "import json; [print(f\"{e.get('file', '?')}:{e.get('line', 0)}: {e.get('message', '')}\") for e in json.load(open('$f'))]"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           else
@@ -2049,8 +2049,9 @@ jobs:
             bid=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$base_run/artifacts?per_page=100" \
               -q '[.artifacts[] | select(.name | startswith("ci-metrics-python-"))] | sort_by(.name) | last | .id' 2>/dev/null) || true
             if [ -n "$bid" ] && [ "$bid" != "null" ]; then
-              fetch "${CIM}"/base.zip "repos/$GITHUB_REPOSITORY/actions/artifacts/$bid/zip" \
-                && unzip -o -q "${CIM}"/base.zip -d "${CIM}"/base 2>/dev/null || true
+              if fetch "${CIM}"/base.zip "repos/$GITHUB_REPOSITORY/actions/artifacts/$bid/zip"; then
+                unzip -o -q "${CIM}"/base.zip -d "${CIM}"/base 2>/dev/null || true
+              fi
             fi
           fi
 

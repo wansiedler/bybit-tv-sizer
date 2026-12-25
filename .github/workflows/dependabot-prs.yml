@@ -78,7 +78,8 @@ jobs:
           changed=0
           for pair in "${pairs[@]}"; do
             txt="${pair%%:*}"; lock="${pair##*:}"
-            [ -f "$txt" ] && [ -f "$lock" ] || continue
+            [ -f "$txt" ] || continue
+            [ -f "$lock" ] || continue
             grep -qxF "$txt" <<<"$moved" || continue
             uv pip compile "$txt" --generate-hashes --python-version 3.12 -o "$lock" --quiet
             if git diff --quiet -- "$lock"; then
