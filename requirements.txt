@@ -5,7 +5,7 @@
 #     uv pip compile requirements.txt --generate-hashes -o requirements.lock
 #
 telethon>=1.46.0
-httpx>=0.28.1
+httpx>=0.29.0
 python-dotenv>=1.2.4
 PyChromecast>=14.1.1
 gTTS>=2.5.4
