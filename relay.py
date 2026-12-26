@@ -549,9 +549,11 @@ async def run() -> None:
     try:
         # Not the client itself but a holder that replaces it: the pool this
         # relay shares between every watcher wedged on 21.12.2026 and stayed
-        # wedged. Everything downstream only ever calls get and post, which
-        # is what the cast tells the type checkers — the same bargain the
-        # tests strike with their fakes.
+        # wedged. The holder also keeps Telegram on a client of its own, so
+        # a starved trading pool still lets the reports out. Everything
+        # downstream only ever calls get and post, which is what the cast
+        # tells the type checkers — the same bargain the tests strike with
+        # their fakes.
         async with pool.Renewing() as holder:
             http = cast(httpx.AsyncClient, holder)
             stats = commands.Stats()
