@@ -54,6 +54,11 @@ class Clock:
         self.now += seconds
 
 
+BYBIT = "https://example.test"
+GOOGLE = "https://sheets.example"
+TELEGRAM = "https://api.telegram.org/bot1/getUpdates"
+
+
 def built(*clients):
     """A factory that hands out the given clients in order."""
     made = list(clients)
@@ -64,11 +69,11 @@ def built(*clients):
     return make
 
 
-def wedged(renewing, times: int, clock: Clock, apart: float) -> None:
+def wedged(renewing, times: int, clock: Clock, apart: float, url=BYBIT) -> None:
     """Let the pool refuse `times` times, `apart` seconds between each."""
     for _ in range(times):
         with pytest.raises(httpx.PoolTimeout):
-            asyncio.run(renewing.get("https://example.test"))
+            asyncio.run(renewing.get(url))
         clock.tick(apart)
 
 
@@ -76,12 +81,12 @@ def test_a_call_reaches_the_client_and_brings_back_its_answer():
     client = FakeClient()
     renewing = pool.Renewing(make=built(client))
 
-    assert asyncio.run(renewing.get("https://example.test", timeout=5)) == "get ok"
-    assert asyncio.run(renewing.post("https://example.test", json={"a": 1})) == "post ok"
-    assert client.calls == [
-        ("get", ("https://example.test",), {"timeout": 5}),
-        ("post", ("https://example.test",), {"json": {"a": 1}}),
-    ]
+    assert asyncio.run(renewing.get(BYBIT, timeout=5)) == "get ok"
+    assert asyncio.run(renewing.post(BYBIT, json={"a": 1})) == "post ok"
+
+    verbs = [(verb, args) for verb, args, _ in client.calls]
+    assert verbs == [("get", (BYBIT,)), ("post", (BYBIT,))]
+    assert client.calls[1][2] == {"json": {"a": 1}}
 
 
 def test_one_refusal_is_raised_and_the_client_is_kept():
@@ -90,7 +95,7 @@ def test_one_refusal_is_raised_and_the_client_is_kept():
     renewing = pool.Renewing(make=built(client, spare))
 
     with pytest.raises(httpx.PoolTimeout):
-        asyncio.run(renewing.get("https://example.test"))
+        asyncio.run(renewing.get(BYBIT))
 
     assert not client.closed
     assert spare.calls == []
@@ -112,7 +117,7 @@ def test_a_pool_that_refuses_for_longer_than_the_window_is_replaced(caplog):
         wedged(renewing, 3, clock, pool.WEDGE_SEC / 2)
 
     assert "pool wedged" in caplog.text
-    assert asyncio.run(renewing.get("https://example.test")) == "get ok"
+    assert asyncio.run(renewing.get(BYBIT)) == "get ok"
     assert fresh.calls
 
 
@@ -124,7 +129,7 @@ def test_a_success_in_between_clears_the_count():
 
     wedged(renewing, 1, clock, pool.WEDGE_SEC * 2)
     flaky.fail = None
-    assert asyncio.run(renewing.get("https://example.test")) == "get ok"
+    assert asyncio.run(renewing.get(BYBIT)) == "get ok"
     flaky.fail = httpx.PoolTimeout("busy")
     wedged(renewing, 1, clock, pool.WEDGE_SEC * 2)
 
@@ -146,11 +151,11 @@ def test_several_tasks_that_trip_at_once_replace_the_client_once(caplog):
 
     async def storm():
         clock.tick(pool.WEDGE_SEC * 2)
-        tripped = [renewing.get("https://example.test") for _ in range(10)]
+        tripped = [renewing.get(BYBIT) for _ in range(10)]
         return await asyncio.gather(*tripped, return_exceptions=True)
 
     with pytest.raises(httpx.PoolTimeout):
-        asyncio.run(renewing.get("https://example.test"))
+        asyncio.run(renewing.get(BYBIT))
     with caplog.at_level(logging.ERROR, logger="relay.pool"):
         answers = asyncio.run(storm())
 
@@ -168,7 +173,7 @@ def test_the_replaced_client_is_closed():
     async def wedge_and_settle():
         for _ in range(3):
             try:
-                await renewing.get("https://example.test")
+                await renewing.get(BYBIT)
             except httpx.PoolTimeout:
                 pass
             clock.tick(pool.WEDGE_SEC)
@@ -188,12 +193,12 @@ def test_a_close_that_hangs_does_not_hold_the_relay():
     async def wedge_and_settle():
         for _ in range(3):
             try:
-                await renewing.get("https://example.test")
+                await renewing.get(BYBIT)
             except httpx.PoolTimeout:
                 pass
             clock.tick(pool.WEDGE_SEC)
         await renewing.drain()
-        return await renewing.get("https://example.test")
+        return await renewing.get(BYBIT)
 
     assert asyncio.run(wedge_and_settle()) == "get ok"
 
@@ -204,7 +209,127 @@ def test_closing_the_holder_closes_the_client_it_holds():
 
     async def use_and_close():
         async with renewing as http:
-            await http.get("https://example.test")
+            await http.get(BYBIT)
 
     asyncio.run(use_and_close())
     assert client.closed
+
+
+def test_a_success_on_another_host_leaves_the_wedge_standing(caplog):
+    """26.12.2026: Bybit refused for 22 hours and the holder never swapped.
+
+    The window was one number for every host, and the Telegram long poll —
+    excluded from the proxy, so always answering — cleared it every 25
+    seconds. The window never reached its 60. A host that keeps refusing
+    is now judged on its own refusals.
+    """
+    clock = Clock()
+    stuck, fresh = FakeClient(httpx.PoolTimeout("busy")), FakeClient()
+    renewing = pool.Renewing(make=built(stuck, fresh), now=clock)
+
+    async def refuse_bybit_while_sheets_answers():
+        for _ in range(3):
+            with pytest.raises(httpx.PoolTimeout):
+                await renewing.get(BYBIT)
+            stuck.fail = None
+            await renewing.get(GOOGLE)
+            stuck.fail = httpx.PoolTimeout("busy")
+            clock.tick(pool.WEDGE_SEC / 2)
+
+    with caplog.at_level(logging.ERROR, logger="relay.pool"):
+        asyncio.run(refuse_bybit_while_sheets_answers())
+
+    assert "pool wedged" in caplog.text
+
+
+def test_telegram_answers_on_a_client_of_its_own():
+    """The error channel must not share the pool the trading path starves."""
+    trading, telegram = FakeClient(), FakeClient()
+    renewing = pool.Renewing(make=built(trading, telegram))
+
+    assert asyncio.run(renewing.get(BYBIT)) == "get ok"
+    assert asyncio.run(renewing.get(TELEGRAM)) == "get ok"
+
+    assert [args for _, args, _ in trading.calls] == [(BYBIT,)]
+    assert [args for _, args, _ in telegram.calls] == [(TELEGRAM,)]
+
+
+def test_a_wedged_trading_pool_leaves_the_telegram_client_alone(caplog):
+    """Swapping one lane must not take the client the reports go out on."""
+    clock = Clock()
+    stuck, telegram, fresh = (
+        FakeClient(httpx.PoolTimeout("busy")),
+        FakeClient(),
+        FakeClient(),
+    )
+    renewing = pool.Renewing(make=built(stuck, telegram, fresh), now=clock)
+
+    assert asyncio.run(renewing.get(TELEGRAM)) == "get ok"
+    with caplog.at_level(logging.ERROR, logger="relay.pool"):
+        wedged(renewing, 3, clock, pool.WEDGE_SEC / 2)
+
+    assert "pool wedged" in caplog.text
+    assert asyncio.run(renewing.get(TELEGRAM)) == "get ok"
+    assert len(telegram.calls) == 2
+    assert not telegram.closed
+
+
+def test_a_plain_timeout_keeps_its_seconds_but_waits_briefly_for_a_slot():
+    """A number means every phase, pool included: 15 seconds for a slot.
+
+    Under a stalled proxy that is 15 seconds of a watcher doing nothing.
+    The seconds the caller asked for stay on the phases they were meant
+    for; only the wait for a free slot is cut short.
+    """
+    client = FakeClient()
+    renewing = pool.Renewing(make=built(client))
+
+    asyncio.run(renewing.get(BYBIT, timeout=15))
+
+    timeout = client.calls[0][2]["timeout"]
+    assert timeout.connect == 15
+    assert timeout.read == 15
+    assert timeout.pool == pool.WAIT_SEC
+
+
+def test_a_timeout_the_caller_shaped_is_left_as_it_is():
+    client = FakeClient()
+    renewing = pool.Renewing(make=built(client))
+    given = httpx.Timeout(5, pool=1)
+
+    asyncio.run(renewing.get(BYBIT, timeout=given))
+
+    assert client.calls[0][2]["timeout"] is given
+
+
+def test_the_default_client_bounds_its_pool_and_its_wait():
+    """A pool of a hundred is a hundred slots a stalled proxy can hold."""
+    client = pool.build()
+    try:
+        assert client.timeout.pool == pool.WAIT_SEC
+        assert client._transport._pool._max_connections == pool.MAX_CONNECTIONS
+    finally:
+        asyncio.run(client.aclose())
+
+
+def test_closing_the_holder_closes_every_client_it_built():
+    trading, telegram = FakeClient(), FakeClient()
+    renewing = pool.Renewing(make=built(trading, telegram))
+
+    async def use_both_and_close():
+        async with renewing as http:
+            await http.get(BYBIT)
+            await http.get(TELEGRAM)
+
+    asyncio.run(use_both_and_close())
+    assert trading.closed
+    assert telegram.closed
+
+
+def test_a_url_the_holder_cannot_parse_still_reaches_the_client():
+    """Routing must never turn a caller's bad URL into the holder's error."""
+    client = FakeClient()
+    renewing = pool.Renewing(make=built(client))
+
+    assert asyncio.run(renewing.get("http://:::")) == "get ok"
+    assert [args for _, args, _ in client.calls] == [("http://:::",)]
