@@ -19,10 +19,23 @@ So Telegram now runs on a client of its own, and a host is judged on its
 own refusals. The watchers keep the holder and never see the swap; `get`
 and `post` are all they ever used.
 
+On 27.12.2026 the calls began timing out in bursts instead: two to four
+at a time, a few times a minute, on every host at once. The network was
+cleared by measurement — a second client in the same container answered
+200 of 200 handshakes while the relay beside it failed — so the stall is
+in this process, and this module is where every call of it passes. It now
+says which host stalled, in which phase, and for how long, and it caps the
+connect phase so one stalled handshake no longer holds a slot for fifteen
+seconds. A timed-out GET is tried once more: reading is safe to repeat,
+and the retry costs less than a missed poll.
+
     POOL_WEDGE_SEC=60   # unbroken refusal after which the client is replaced
     POOL_CLOSE_SEC=10   # how long the replaced client may take to close
     POOL_WAIT_SEC=5     # how long a call waits for a free slot
     POOL_MAX=32         # slots a stalled upstream can hold at once
+    POOL_CONNECT_SEC=5  # how long one connection may take to come up
+    POOL_SLOW_SEC=1     # a call slower than this is worth a line
+    POOL_RETRY_GET=1    # 0 stops a timed-out GET from being tried again
 """
 
 import asyncio
@@ -44,6 +57,9 @@ WAIT_SEC = float(os.getenv("POOL_WAIT_SEC", "5"))
 MAX_CONNECTIONS = int(os.getenv("POOL_MAX", "32"))
 KEEPALIVE = int(os.getenv("POOL_KEEPALIVE", "10"))
 DEFAULT_SEC = float(os.getenv("POOL_TIMEOUT_SEC", "15"))
+CONNECT_SEC = float(os.getenv("POOL_CONNECT_SEC", "5"))
+SLOW_SEC = float(os.getenv("POOL_SLOW_SEC", "1"))
+RETRY_GET = os.getenv("POOL_RETRY_GET", "1").lower() not in ("0", "false", "no", "")
 
 # The lane a host runs on. Telegram carries the error reports and the
 # commands, and it is reached without the proxy the rest goes through:
@@ -57,7 +73,7 @@ def build() -> httpx.AsyncClient:
     """A client whose pool is bounded and whose wait for a slot is short."""
     return httpx.AsyncClient(
         limits=httpx.Limits(max_connections=MAX_CONNECTIONS, max_keepalive_connections=KEEPALIVE),
-        timeout=httpx.Timeout(DEFAULT_SEC, pool=WAIT_SEC),
+        timeout=httpx.Timeout(DEFAULT_SEC, connect=CONNECT_SEC, pool=WAIT_SEC),
     )
 
 
@@ -79,16 +95,17 @@ def lane_of(host: str) -> str:
 
 
 def _timeout(kw: dict) -> dict:
-    """Keep the seconds the caller asked for, but not for the slot.
+    """Keep the seconds the caller asked for, but not for every phase.
 
-    `timeout=15` means fifteen seconds for every phase, the wait for a
-    free connection included. Under a stalled upstream that is fifteen
-    seconds of a watcher doing nothing at all.
+    `timeout=15` means fifteen seconds for each phase, the wait for a free
+    connection and the handshake included. Under a stalled upstream that
+    is fifteen seconds of a watcher doing nothing at all, so the slot and
+    the connection keep their own shorter limits.
     """
     given = kw.get("timeout")
     if not isinstance(given, (int, float)):
         return kw
-    return kw | {"timeout": httpx.Timeout(given, pool=WAIT_SEC)}
+    return kw | {"timeout": httpx.Timeout(given, connect=CONNECT_SEC, pool=WAIT_SEC)}
 
 
 class _Lane:
@@ -101,15 +118,52 @@ class _Lane:
         self._closing: set[asyncio.Future] = set()
 
     async def send(self, verb: str, host: str, *args, **kw):
-        """Hand the call to the client of the moment, and judge the answer."""
+        """Hand the call to the client of the moment, and judge the answer.
+
+        A GET that timed out is tried once more. Reading is safe to repeat
+        and the stalls come in bursts of a second or two, so the second
+        try usually lands. A refused slot is not retried: the pool is
+        already full, and asking again only makes the queue longer.
+        """
+        for _ in range(self._retries(verb)):
+            try:
+                return await self._once(verb, host, *args, **kw)
+            except httpx.PoolTimeout:
+                raise
+            except httpx.TimeoutException:
+                continue
+        return await self._once(verb, host, *args, **kw)
+
+    @staticmethod
+    def _retries(verb: str) -> int:
+        """How many tries come before the one whose failure the caller sees."""
+        return 1 if RETRY_GET and verb == "get" else 0
+
+    async def _once(self, verb: str, host: str, *args, **kw):
+        """One attempt, timed, and recorded when it stalls."""
         client = self.client
+        started = self._now()
         try:
             answer = await getattr(client, verb)(*args, **_timeout(kw))
         except httpx.PoolTimeout:
             self._refused(client, host)
+            self._trace(verb, host, "PoolTimeout", started)
             raise
+        except httpx.TimeoutException as timeout:
+            self._trace(verb, host, type(timeout).__name__, started)
+            raise
+        if self._now() - started >= SLOW_SEC:
+            self._trace(verb, host, "slow", started)
         self._refusing_since.pop(host, None)
         return answer
+
+    def _trace(self, verb: str, host: str, outcome: str, started: float) -> None:
+        """One line per call that stalled: the host, the phase, the seconds.
+
+        A warning, not an error: these are the symptom being measured, and
+        the error channel already carries what the watchers make of them.
+        """
+        log.warning("%s %s %s after %.1fs", verb, host or "?", outcome, self._now() - started)
 
     def _refused(self, client, host: str) -> None:
         """Count one refusal, and replace the pool that keeps refusing.
