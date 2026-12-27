@@ -453,6 +453,39 @@ def test_a_call_that_answers_slowly_is_traced_too(caplog):
     assert "slow" in caplog.text
 
 
+def test_a_call_that_was_meant_to_wait_is_not_called_slow(caplog):
+    """A long poll holds the line its full term, which is not a stall."""
+    clock = Clock()
+    renewing = pool.Renewing(make=built(Dawdling(clock, pool.SLOW_SEC * 25)), now=clock)
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        assert asyncio.run(renewing.get(BYBIT, expect_wait=True)) == "get ok"
+
+    assert caplog.text == ""
+
+
+def test_the_waiting_flag_never_reaches_the_client(caplog):
+    """httpx knows nothing of it, so it has to be gone before the call."""
+    client = FakeClient()
+    renewing = pool.Renewing(make=built(client), now=Clock())
+
+    asyncio.run(renewing.get(BYBIT, expect_wait=True))
+
+    assert "expect_wait" not in client.calls[0][2]
+
+
+def test_a_waiting_call_that_times_out_is_still_traced(caplog):
+    """The wait is expected. Failing to come back at all is not."""
+    client = FakeClient(httpx.ReadTimeout("nothing came"))
+    renewing = pool.Renewing(make=built(client))
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        with pytest.raises(httpx.ReadTimeout):
+            asyncio.run(renewing.get(BYBIT, expect_wait=True))
+
+    assert "ReadTimeout" in caplog.text
+
+
 def test_a_call_that_answers_at_once_says_nothing(caplog):
     client = FakeClient()
     renewing = pool.Renewing(make=built(client), now=Clock())

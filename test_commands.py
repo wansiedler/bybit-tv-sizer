@@ -382,9 +382,11 @@ class FakeHTTP:
     def __init__(self, payload):
         self.payload = payload
         self.params: list[dict] = []
+        self.expect_wait: list[bool] = []
 
-    async def get(self, url, params=None, timeout=None):
+    async def get(self, url, params=None, timeout=None, expect_wait=False):
         self.params.append(params or {})
+        self.expect_wait.append(expect_wait)
 
         class Response:
             def __init__(self, payload):
@@ -403,6 +405,15 @@ def test_fetch_updates_passes_the_offset(owner):
 
     assert updates == [{"update_id": 7}]
     assert http.params[0]["offset"] == 5
+
+
+def test_the_long_poll_says_it_is_meant_to_wait(owner):
+    # Without the flag every empty poll reads as a 25 second stall.
+    http = FakeHTTP({"ok": True, "result": []})
+
+    asyncio.run(commands.fetch_updates(http, None))
+
+    assert http.expect_wait == [True]
 
 
 def test_fetch_updates_omits_a_missing_offset(owner):
