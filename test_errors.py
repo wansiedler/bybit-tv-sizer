@@ -145,6 +145,96 @@ def test_the_memory_of_reasons_does_not_grow_without_end():
 
 
 # --------------------------------------------------------------------------- #
+#  a timeout has to show it is not alone                                       #
+# --------------------------------------------------------------------------- #
+def timed_out(message="bybit poll failed", failure=None):
+    """A record carrying a timeout, the way a watcher logs one."""
+    failure = failure or httpx.ConnectTimeout("handshake")
+    return record(name="relay.bybit", msg=message, exc=(type(failure), failure, None))
+
+
+def test_a_timeout_is_the_kind_of_fault_that_waits():
+    assert errors.transient(timed_out()) is True
+
+
+def test_a_refusal_speaks_the_first_time():
+    """A 403 from the journal is news at once; that is why this exists."""
+    assert errors.transient(record()) is False
+
+
+def test_a_record_with_no_exception_at_all_speaks_the_first_time():
+    assert errors.transient(record(exc=None)) is False
+
+
+def test_a_lone_timeout_is_kept_back():
+    """27.12.2026: 2-5% of the polls timed out, and each one reached the chat."""
+    gate = errors.Gate(burst=4, window=60.0, repeat=900.0)
+
+    assert gate.admit("relay.bybit:poll failed", 0.0, streak=3) is False
+    assert gate.admit("relay.bybit:poll failed", 1.0, streak=3) is False
+
+
+def test_the_third_timeout_in_one_window_speaks_for_all_three():
+    gate = errors.Gate(burst=4, window=60.0, repeat=900.0)
+
+    said = [gate.admit("relay.bybit:poll failed", t, streak=3) for t in (0.0, 1.0, 2.0)]
+
+    assert said == [False, False, True]
+    assert gate.held() == 2
+
+
+def test_a_timeout_in_a_later_window_starts_the_run_over():
+    """A timeout every few minutes is weather, not news."""
+    gate = errors.Gate(burst=4, window=60.0, repeat=900.0)
+    gate.admit("relay.bybit:poll failed", 0.0, streak=3)
+    gate.admit("relay.bybit:poll failed", 1.0, streak=3)
+
+    assert gate.admit("relay.bybit:poll failed", 61.0, streak=3) is False
+
+
+def test_each_reason_counts_its_own_run():
+    gate = errors.Gate(burst=4, window=60.0, repeat=900.0)
+    gate.admit("relay.bybit:poll failed", 0.0, streak=2)
+
+    assert gate.admit("relay.sizer:pass failed", 0.0, streak=2) is False
+
+
+def test_the_memory_of_runs_does_not_grow_without_end():
+    gate = errors.Gate(burst=10_000, window=10.0, repeat=1e9)
+    for n in range(400):
+        gate.admit(f"fault-{n}", float(n), streak=2)
+
+    assert len(gate._runs) < 300
+
+
+def sent_for(count: int) -> list[str]:
+    """What the chat hears when the same timeout is logged `count` times."""
+
+    async def go() -> list[str]:
+        chat = Chat()
+        handler = errors.Telegram(asyncio.get_running_loop(), chat.send)
+        for _ in range(count):
+            handler.emit(timed_out())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return chat.sent
+
+    return asyncio.run(go())
+
+
+def test_a_run_of_timeouts_reaches_the_chat_through_the_handler():
+    """The threshold lives in the handler, so the handler has to apply it."""
+    said = sent_for(errors.STREAK)
+
+    assert len(said) == 1
+    assert "bybit poll failed" in said[0]
+
+
+def test_one_timeout_on_its_own_reaches_nobody():
+    assert sent_for(1) == []
+
+
+# --------------------------------------------------------------------------- #
 #  the handler                                                                 #
 # --------------------------------------------------------------------------- #
 class Chat:

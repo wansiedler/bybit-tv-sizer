@@ -13,11 +13,19 @@ any module logs at ERROR goes out, including code written after it.
     ERROR_REPEAT_SEC=900     # the same reason again, no sooner than this
     ERROR_BURST=4            # at most this many in a window
     ERROR_WINDOW_SEC=60      # the window the burst is counted over
+    ERROR_STREAK=3           # timeouts needed in a window before one speaks
 
-Two guards, because an error channel that floods is one you learn to
+Three guards, because an error channel that floods is one you learn to
 ignore. A standing fault — no margin, a dead endpoint — says itself once
-and then holds its tongue; and a storm is capped, with the ones held back
-counted rather than dropped quietly.
+and then holds its tongue; a storm is capped, with the ones held back
+counted rather than dropped quietly; and a lone timeout waits to see
+whether it has company.
+
+That last one answers 27.12.2026, when two to five per cent of the polls
+timed out and every one of them reached the chat, though the watcher
+behind it tried again half a second later and got its answer. A timeout
+is only news as a run, so a run is what it takes. Nothing else waits: a
+403 from the journal still speaks the first time.
 """
 
 import asyncio
@@ -25,6 +33,7 @@ import logging
 import os
 import time
 
+import httpx
 from dotenv import load_dotenv
 
 # relay.py imports this module before its own load_dotenv, same as speaker.
@@ -36,6 +45,7 @@ NOTIFY_ERRORS = os.getenv("NOTIFY_ERRORS", "1").lower() not in ("0", "false", "n
 REPEAT_SEC = float(os.getenv("ERROR_REPEAT_SEC", "900"))
 BURST = int(os.getenv("ERROR_BURST", "4"))
 WINDOW_SEC = float(os.getenv("ERROR_WINDOW_SEC", "60"))
+STREAK = int(os.getenv("ERROR_STREAK", "3"))
 
 # How much of a message survives: enough to name the fault, not enough to
 # bury the chat. Tracebacks stay in the log, where they are readable.
@@ -54,6 +64,18 @@ def reason(record: logging.LogRecord) -> str:
     # take down the handler that was trying to report something else.
     except Exception:  # noqa: BLE001
         return f"{record.name}:<unformattable>"
+
+
+def transient(record: logging.LogRecord) -> bool:
+    """Whether a retry a moment later usually clears this fault.
+
+    A single timeout says little: the watcher polls again within the
+    second and the next pass answers. Only a run of them inside one window
+    is worth the chat. Everything else speaks the first time, which is the
+    whole reason this handler exists.
+    """
+    failure = record.exc_info[1] if record.exc_info else None
+    return isinstance(failure, httpx.TimeoutException)
 
 
 def named(exc: BaseException) -> str:
@@ -101,12 +123,20 @@ class Gate:
     ) -> None:
         self.burst, self.window, self.repeat = burst, window, repeat
         self._said: dict[str, float] = {}
+        self._runs: dict[str, tuple[float, int]] = {}
         self._opened = 0.0
         self._sent = 0
         self._held = 0
 
-    def admit(self, key: str, now: float) -> bool:
-        """Whether this reason may speak now."""
+    def admit(self, key: str, now: float, streak: int = 1) -> bool:
+        """Whether this reason may speak now.
+
+        `streak` is how many of this reason one window must hold before
+        the first of them is let through.
+        """
+        if not self._run_long_enough(key, now, streak):
+            self._held += 1
+            return False
         said = self._said.get(key)
         if said is not None and now - said < self.repeat:
             return False
@@ -125,6 +155,24 @@ class Gate:
         self._said[key] = now
         self._sent += 1
         return True
+
+    def _run_long_enough(self, key: str, now: float, streak: int) -> bool:
+        """Count this reason in its window, and say whether the run is up.
+
+        The run is per reason and starts over with each window, so a
+        timeout every few minutes stays quiet while a burst of them does
+        not. A reason that needs no run is not counted at all.
+        """
+        if streak <= 1:
+            return True
+        opened, seen = self._runs.get(key, (now, 0))
+        if now - opened >= self.window:
+            opened, seen = now, 0
+        seen += 1
+        self._runs[key] = (opened, seen)
+        if len(self._runs) > 256:
+            self._runs = {k: v for k, v in self._runs.items() if now - v[0] < self.window}
+        return seen >= streak
 
     def held(self) -> int:
         """How many were kept back in this window; reported once, then zero."""
@@ -150,7 +198,8 @@ class Telegram(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if self._sending or record.name.startswith("relay.errors"):
             return
-        if not self._gate.admit(reason(record), time.monotonic()):
+        streak = STREAK if transient(record) else 1
+        if not self._gate.admit(reason(record), time.monotonic(), streak):
             return
         held = self._gate.held()
         text = describe(record)

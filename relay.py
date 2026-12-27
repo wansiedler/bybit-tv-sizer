@@ -26,6 +26,7 @@ import bybit_watch
 import commands
 import errors
 import ip_watch
+import loopwatch
 import pool
 import sheets
 import sizer
@@ -609,7 +610,11 @@ async def run() -> None:
                     _command_handlers(http, links),
                 )
             )
-            background = {answering} | _spawn_watchers(http)
+            # The watchdog is one of the watchers only in that it runs
+            # beside them: it calls nothing and reports the loop's own
+            # lateness, which is the one thing a stalled watcher cannot.
+            background = {answering, asyncio.create_task(loopwatch.watch())}
+            background |= _spawn_watchers(http)
             if tv_alerts.enabled():
                 alerts: asyncio.Queue = asyncio.Queue()
                 webhook = tv_alerts.serve(asyncio.get_running_loop(), alerts)

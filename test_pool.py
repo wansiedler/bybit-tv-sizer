@@ -274,12 +274,13 @@ def test_a_wedged_trading_pool_leaves_the_telegram_client_alone(caplog):
     assert not telegram.closed
 
 
-def test_a_plain_timeout_keeps_its_seconds_but_waits_briefly_for_a_slot():
-    """A number means every phase, pool included: 15 seconds for a slot.
+def test_a_plain_timeout_keeps_its_seconds_but_not_for_slot_or_handshake():
+    """A number means every phase: 15 seconds for a slot, 15 to connect.
 
-    Under a stalled proxy that is 15 seconds of a watcher doing nothing.
-    The seconds the caller asked for stay on the phases they were meant
-    for; only the wait for a free slot is cut short.
+    Under a stalled proxy that is 15 seconds of a watcher doing nothing,
+    and 15 seconds of a slot held by one handshake. The seconds the caller
+    asked for stay on the phases they were meant for; the wait for a free
+    slot and the wait for a connection keep their own shorter limits.
     """
     client = FakeClient()
     renewing = pool.Renewing(make=built(client))
@@ -287,8 +288,8 @@ def test_a_plain_timeout_keeps_its_seconds_but_waits_briefly_for_a_slot():
     asyncio.run(renewing.get(BYBIT, timeout=15))
 
     timeout = client.calls[0][2]["timeout"]
-    assert timeout.connect == 15
     assert timeout.read == 15
+    assert timeout.connect == pool.CONNECT_SEC
     assert timeout.pool == pool.WAIT_SEC
 
 
@@ -307,6 +308,7 @@ def test_the_default_client_bounds_its_pool_and_its_wait():
     client = pool.build()
     try:
         assert client.timeout.pool == pool.WAIT_SEC
+        assert client.timeout.connect == pool.CONNECT_SEC
         assert client._transport._pool._max_connections == pool.MAX_CONNECTIONS
     finally:
         asyncio.run(client.aclose())
@@ -333,3 +335,141 @@ def test_a_url_the_holder_cannot_parse_still_reaches_the_client():
 
     assert asyncio.run(renewing.get("http://:::")) == "get ok"
     assert [args for _, args, _ in client.calls] == [("http://:::",)]
+
+
+class Flaky(FakeClient):
+    """A client that times out for a while, then answers."""
+
+    def __init__(self, failures: int, fail: Exception) -> None:
+        super().__init__()
+        self.left, self.first = failures, fail
+
+    async def _answer(self, verb, args, kw):
+        self.calls.append((verb, args, kw))
+        if self.left:
+            self.left -= 1
+            raise self.first
+        return f"{verb} ok"
+
+
+def test_a_timed_out_get_is_tried_again_and_the_second_try_answers():
+    """27.12.2026: the stalls lasted a second or two, so the retry lands."""
+    client = Flaky(1, httpx.ConnectTimeout("handshake"))
+    renewing = pool.Renewing(make=built(client))
+
+    assert asyncio.run(renewing.get(BYBIT)) == "get ok"
+    assert len(client.calls) == 2
+
+
+def test_a_get_that_keeps_timing_out_still_reaches_the_caller():
+    client = Flaky(5, httpx.ReadTimeout("nothing came back"))
+    renewing = pool.Renewing(make=built(client))
+
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(renewing.get(BYBIT))
+
+    assert len(client.calls) == 2
+
+
+def test_a_timed_out_post_is_not_tried_again():
+    """A write is not safe to repeat: the first one may have landed."""
+    client = Flaky(1, httpx.ConnectTimeout("handshake"))
+    renewing = pool.Renewing(make=built(client))
+
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(renewing.post(BYBIT, json={"amend": 1}))
+
+    assert len(client.calls) == 1
+
+
+def test_a_refused_slot_is_not_tried_again():
+    """The pool is already full; asking again only lengthens the queue."""
+    client = Flaky(1, httpx.PoolTimeout("busy"))
+    renewing = pool.Renewing(make=built(client))
+
+    with pytest.raises(httpx.PoolTimeout):
+        asyncio.run(renewing.get(BYBIT))
+
+    assert len(client.calls) == 1
+
+
+def test_the_retry_can_be_turned_off(monkeypatch):
+    monkeypatch.setattr(pool, "RETRY_GET", False)
+    client = Flaky(1, httpx.ConnectTimeout("handshake"))
+    renewing = pool.Renewing(make=built(client))
+
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(renewing.get(BYBIT))
+
+    assert len(client.calls) == 1
+
+
+def test_a_stalled_call_names_the_host_and_the_phase(caplog):
+    """The log has to answer which host stalled, and in which phase."""
+    client = FakeClient(httpx.ConnectTimeout("handshake"))
+    renewing = pool.Renewing(make=built(client))
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        with pytest.raises(httpx.ConnectTimeout):
+            asyncio.run(renewing.get(BYBIT))
+
+    said = caplog.text
+    assert "ConnectTimeout" in said
+    assert "example.test" in said
+    assert "get" in said
+
+
+def test_a_refused_slot_is_traced_as_well(caplog):
+    client = FakeClient(httpx.PoolTimeout("busy"))
+    renewing = pool.Renewing(make=built(client))
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        with pytest.raises(httpx.PoolTimeout):
+            asyncio.run(renewing.get(BYBIT))
+
+    assert "PoolTimeout" in caplog.text
+
+
+class Dawdling(FakeClient):
+    """A client whose answer costs the clock some seconds."""
+
+    def __init__(self, clock: Clock, takes: float) -> None:
+        super().__init__()
+        self.clock, self.takes = clock, takes
+
+    async def _answer(self, verb, args, kw):
+        self.clock.tick(self.takes)
+        return await super()._answer(verb, args, kw)
+
+
+def test_a_call_that_answers_slowly_is_traced_too(caplog):
+    """A slow answer is the same fault one notch earlier."""
+    clock = Clock()
+    renewing = pool.Renewing(make=built(Dawdling(clock, pool.SLOW_SEC)), now=clock)
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        assert asyncio.run(renewing.get(BYBIT)) == "get ok"
+
+    assert "slow" in caplog.text
+
+
+def test_a_call_that_answers_at_once_says_nothing(caplog):
+    client = FakeClient()
+    renewing = pool.Renewing(make=built(client), now=Clock())
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        asyncio.run(renewing.get(BYBIT))
+
+    assert caplog.text == ""
+
+
+def test_a_stalled_call_without_a_host_is_still_traced(caplog):
+    """An unparsable URL leaves no host, and the line still has to read."""
+    client = FakeClient(httpx.ConnectTimeout("handshake"))
+    renewing = pool.Renewing(make=built(client))
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        with pytest.raises(httpx.ConnectTimeout):
+            asyncio.run(renewing.get("http://:::"))
+
+    assert "get ? ConnectTimeout" in caplog.text
