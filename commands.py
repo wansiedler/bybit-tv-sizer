@@ -15,7 +15,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, cast
 
 import httpx
 from dotenv import load_dotenv
@@ -87,7 +87,25 @@ class Refused(Exception):
     """Telegram answered, but said no. Backing off is the only sane response."""
 
 
-async def fetch_updates(http: httpx.AsyncClient, offset: int | None) -> list[dict]:
+class Polls(Protocol):
+    """What a long poll needs: a GET that is told to expect the wait.
+
+    The relay hands every module `pool.Renewing` under an
+    `httpx.AsyncClient` annotation, and httpx declares no `expect_wait`.
+    This states what the call really needs, so the test doubles fit too.
+    """
+
+    async def get(  # pragma: no cover - a declaration, never a call
+        self,
+        url: str,
+        *,
+        params: dict[str, int],
+        timeout: float,
+        expect_wait: bool,
+    ) -> Any: ...
+
+
+async def fetch_updates(http: Polls, offset: int | None) -> list[dict]:
     """One long poll. Raises Refused when Telegram rejects the request."""
     params: dict[str, int] = {"timeout": POLL_TIMEOUT}
     if offset is not None:
@@ -96,6 +114,7 @@ async def fetch_updates(http: httpx.AsyncClient, offset: int | None) -> list[dic
         f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
         params=params,
         timeout=POLL_TIMEOUT + 10,
+        expect_wait=True,  # an empty poll holds the line its full term on purpose
     )
     payload = response.json()
     if not payload.get("ok"):
@@ -411,7 +430,7 @@ async def poll(
     log.info("listening for bot commands")
     while True:
         try:
-            updates = await fetch_updates(http, offset)
+            updates = await fetch_updates(cast(Polls, http), offset)
         except (httpx.HTTPError, ValueError, Refused):
             log.exception("getUpdates failed")
             await asyncio.sleep(5)

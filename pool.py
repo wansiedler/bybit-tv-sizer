@@ -124,6 +124,10 @@ class _Lane:
         and the stalls come in bursts of a second or two, so the second
         try usually lands. A refused slot is not retried: the pool is
         already full, and asking again only makes the queue longer.
+
+        Pass `expect_wait=True` for a call meant to sit and wait, like a
+        long poll. It still reports a timeout; it no longer reports the
+        wait it was asked for as a stall.
         """
         for _ in range(self._retries(verb)):
             try:
@@ -141,6 +145,7 @@ class _Lane:
 
     async def _once(self, verb: str, host: str, *args, **kw):
         """One attempt, timed, and recorded when it stalls."""
+        expect_wait = kw.pop("expect_wait", False)
         client = self.client
         started = self._now()
         try:
@@ -152,7 +157,7 @@ class _Lane:
         except httpx.TimeoutException as timeout:
             self._trace(verb, host, type(timeout).__name__, started)
             raise
-        if self._now() - started >= SLOW_SEC:
+        if not expect_wait and self._now() - started >= SLOW_SEC:
             self._trace(verb, host, "slow", started)
         self._refusing_since.pop(host, None)
         return answer
