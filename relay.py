@@ -193,16 +193,21 @@ async def send_album_via_bot(http: httpx.AsyncClient, caption: str, pngs: list[b
 
 
 async def send_photo_via_bot(
-    http: httpx.AsyncClient, caption: str, png: bytes, buttons: dict | None = None
+    http: httpx.AsyncClient,
+    caption: str,
+    png: bytes,
+    buttons: dict | None = None,
+    chat_id: str | None = None,
 ) -> bool:
     """Post one picture with a caption. Returns True when Telegram accepted it.
 
     `buttons` is an inline keyboard (the exit shares under an entry notice);
-    Telegram wants it as JSON inside the multipart form.
+    Telegram wants it as JSON inside the multipart form. `chat_id` aims the
+    picture somewhere other than the chat the bot normally speaks in.
     """
     import json as _json
 
-    data = {"chat_id": TARGET_CHAT_ID, "caption": caption, "parse_mode": "HTML"}
+    data = {"chat_id": chat_id or TARGET_CHAT_ID, "caption": caption, "parse_mode": "HTML"}
     if buttons:
         data["reply_markup"] = _json.dumps(buttons)
     try:
@@ -518,7 +523,13 @@ def _spawn_watchers(http: httpx.AsyncClient) -> set[asyncio.Task]:
         )
         background.add(
             asyncio.create_task(
-                bybit_watch.daily_poll(http, lambda text: send_to(http, DAILY_CHAT_ID, text, True))
+                bybit_watch.daily_poll(
+                    http,
+                    lambda text: send_to(http, DAILY_CHAT_ID, text, True),
+                    lambda caption, png: send_photo_via_bot(
+                        http, caption, png, chat_id=DAILY_CHAT_ID
+                    ),
+                )
             )
         )
     if sizer.enabled():
