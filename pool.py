@@ -29,6 +29,11 @@ connect phase so one stalled handshake no longer holds a slot for fifteen
 seconds. A timed-out GET is tried once more: reading is safe to repeat,
 and the retry costs less than a missed poll.
 
+On 28.12.2026 one DNS lookup on the proxy failed, the proxy answered
+`500 Unable to connect`, and the sizer lost a pass and paged. That is an
+`httpx.ProxyError`, not a timeout, so the retry did not cover it. A GET
+the proxy or the resolver refused is now tried again as well.
+
     POOL_WEDGE_SEC=60   # unbroken refusal after which the client is replaced
     POOL_CLOSE_SEC=10   # how long the replaced client may take to close
     POOL_WAIT_SEC=5     # how long a call waits for a free slot
@@ -125,6 +130,10 @@ class _Lane:
         try usually lands. A refused slot is not retried: the pool is
         already full, and asking again only makes the queue longer.
 
+        A GET the proxy refused is tried again too. The proxy answers
+        `500 Unable to connect` when it cannot reach the host, and a name
+        that did not resolve raises `ConnectError`. Both last seconds.
+
         Pass `expect_wait=True` for a call meant to sit and wait, like a
         long poll. It still reports a timeout; it no longer reports the
         wait it was asked for as a stall.
@@ -134,7 +143,7 @@ class _Lane:
                 return await self._once(verb, host, *args, **kw)
             except httpx.PoolTimeout:
                 raise
-            except httpx.TimeoutException:
+            except (httpx.TimeoutException, httpx.ProxyError, httpx.ConnectError):
                 continue
         return await self._once(verb, host, *args, **kw)
 
@@ -156,6 +165,10 @@ class _Lane:
             raise
         except httpx.TimeoutException as timeout:
             self._trace(verb, host, type(timeout).__name__, started)
+            raise
+        except (httpx.ProxyError, httpx.ConnectError) as refusal:
+            # The pool is healthy, so this never counts towards a wedge.
+            self._trace(verb, host, type(refusal).__name__, started)
             raise
         if not expect_wait and self._now() - started >= SLOW_SEC:
             self._trace(verb, host, "slow", started)

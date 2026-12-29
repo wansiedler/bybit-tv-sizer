@@ -404,6 +404,70 @@ def test_the_retry_can_be_turned_off(monkeypatch):
     assert len(client.calls) == 1
 
 
+def test_a_get_the_proxy_refused_is_tried_again():
+    """28.12.2026: one DNS lookup on the proxy failed and one pass died."""
+    client = Flaky(1, httpx.ProxyError("500 Unable to connect"))
+    renewing = pool.Renewing(make=built(client))
+
+    assert asyncio.run(renewing.get(BYBIT)) == "get ok"
+    assert len(client.calls) == 2
+
+
+def test_a_get_whose_name_did_not_resolve_is_tried_again():
+    client = Flaky(1, httpx.ConnectError("Name or service not known"))
+    renewing = pool.Renewing(make=built(client))
+
+    assert asyncio.run(renewing.get(BYBIT)) == "get ok"
+    assert len(client.calls) == 2
+
+
+def test_a_get_the_proxy_keeps_refusing_still_reaches_the_caller():
+    client = Flaky(5, httpx.ProxyError("500 Unable to connect"))
+    renewing = pool.Renewing(make=built(client))
+
+    with pytest.raises(httpx.ProxyError):
+        asyncio.run(renewing.get(BYBIT))
+
+    assert len(client.calls) == 2
+
+
+def test_a_post_the_proxy_refused_is_not_tried_again():
+    client = Flaky(1, httpx.ProxyError("500 Unable to connect"))
+    renewing = pool.Renewing(make=built(client))
+
+    with pytest.raises(httpx.ProxyError):
+        asyncio.run(renewing.post(BYBIT, json={"amend": 1}))
+
+    assert len(client.calls) == 1
+
+
+def test_a_refusal_from_the_proxy_does_not_replace_the_client():
+    """The pool is healthy: the name upstream is what failed."""
+    clock = Clock()
+    first = FakeClient(httpx.ProxyError("500 Unable to connect"))
+    renewing = pool.Renewing(make=built(first, FakeClient()), now=clock)
+
+    for _ in range(4):
+        with pytest.raises(httpx.ProxyError):
+            asyncio.run(renewing.get(BYBIT))
+        clock.tick(pool.WEDGE_SEC)
+
+    assert renewing.client is first
+    assert not first.closed
+
+
+def test_a_refused_call_names_the_host_and_the_reason(caplog):
+    client = FakeClient(httpx.ProxyError("500 Unable to connect"))
+    renewing = pool.Renewing(make=built(client))
+
+    with caplog.at_level(logging.WARNING, logger="relay.pool"):
+        with pytest.raises(httpx.ProxyError):
+            asyncio.run(renewing.get(BYBIT))
+
+    assert "ProxyError" in caplog.text
+    assert "example.test" in caplog.text
+
+
 def test_a_stalled_call_names_the_host_and_the_phase(caplog):
     """The log has to answer which host stalled, and in which phase."""
     client = FakeClient(httpx.ConnectTimeout("handshake"))
