@@ -4090,6 +4090,167 @@ def test_the_digest_puts_the_day_in_one_message(keyed):
     ]
 
 
+def _withdrawal(wid, amount, coin="USDC", status="success", fee="0.2", at=None):
+    return {
+        "withdrawId": wid,
+        "amount": amount,
+        "coin": coin,
+        "status": status,
+        "withdrawFee": fee,
+        "createTime": str(at if at is not None else DAY_START + 1),
+    }
+
+
+DAY_START = 1_766_617_200_000  # 25.12.2026, 00:00 CET
+DAY_END = DAY_START + 86_400_000
+
+
+def test_only_the_finished_withdrawals_of_the_day_are_counted(keyed):
+    http = FakeHTTP()
+    http.withdraw_rows = [
+        _withdrawal("w1", "999.2"),
+        _withdrawal("w2", "5", status="Reject"),
+        _withdrawal("w3", "40", at=DAY_END + 1),
+        _withdrawal("w4", "7", at=DAY_START - 1),
+    ]
+
+    moves = asyncio.run(bybit_watch.day_withdrawals(http, DAY_START, DAY_END))
+
+    assert [m["amount"] for m in moves] == [999.2]
+
+
+def test_a_withdrawal_carries_what_the_wallet_was_debited(keyed):
+    """The transfer out of UNIFIED moved the amount plus the network fee."""
+    http = FakeHTTP()
+    http.withdraw_rows = [_withdrawal("w1", "999.2", fee="0.2")]
+
+    moves = asyncio.run(bybit_watch.day_withdrawals(http, DAY_START, DAY_END))
+
+    assert moves[0]["debited"] == pytest.approx(999.4)
+
+
+def test_the_withdrawal_pages_are_followed_to_the_end(keyed):
+    class Paged(FakeHTTP):
+        def __init__(self):
+            super().__init__()
+            self.pages = [
+                {"rows": [_withdrawal("w1", "100")], "nextPageCursor": "more"},
+                {"rows": [_withdrawal("w2", "50")], "nextPageCursor": ""},
+            ]
+
+        async def get(self, url, headers=None, timeout=None):
+            if "/v5/asset/withdraw/query-record" in url:
+                self.requests.append(url)
+                return FakeResponse({"retCode": 0, "result": self.pages.pop(0)})
+            return await super().get(url, headers, timeout)
+
+    http = Paged()
+
+    moves = asyncio.run(bybit_watch.day_withdrawals(http, DAY_START, DAY_END))
+
+    assert [m["amount"] for m in moves] == [100.0, 50.0]
+    assert "cursor=more" in http.requests[1]
+
+
+def test_an_empty_withdrawal_page_with_a_cursor_does_not_spin(keyed):
+    class Forever(FakeHTTP):
+        async def get(self, url, headers=None, timeout=None):
+            if "/v5/asset/withdraw/query-record" in url:
+                return FakeResponse(
+                    {"retCode": 0, "result": {"rows": [], "nextPageCursor": "always"}}
+                )
+            return await super().get(url, headers, timeout)
+
+    assert asyncio.run(bybit_watch.day_withdrawals(Forever(), DAY_START, DAY_END)) == []
+
+
+def test_the_coins_are_summed_one_by_one():
+    moves = [
+        {"coin": "USDC", "amount": 499.0, "debited": 499.2},
+        {"coin": "USDT", "amount": 50.0, "debited": 50.2},
+        {"coin": "USDC", "amount": 1.0, "debited": 1.2},
+    ]
+
+    assert bybit_watch.withdrawn_by_coin(moves) == {"USDC": 500.0, "USDT": 50.0}
+
+
+def test_what_the_wallet_lost_is_known_only_for_stable_coins():
+    stable = [{"coin": "USDC", "amount": 499.0, "debited": 499.2}]
+    other = [{"coin": "BTC", "amount": 0.01, "debited": 0.0101}]
+
+    assert bybit_watch.debited_usd(stable) == pytest.approx(499.2)
+    assert bybit_watch.debited_usd(other) is None
+    assert bybit_watch.debited_usd([]) == 0.0
+
+
+def test_the_digest_names_every_coin_that_left_the_account(keyed):
+    """Coins are not added up: a non-stable would turn into false dollars."""
+    text = bybit_watch.digest(
+        pnls=[+5.0],
+        fees=0,
+        turnover=0,
+        taker_share=0,
+        depo=1_000.0,
+        opened=None,
+        worst=None,
+        best=None,
+        day="25.12",
+        withdrawn={"USDC": 499.0, "USDT": 50.0},
+    )
+
+    assert "вывод 499.00 USDC + 50.00 USDT" in text.splitlines()
+
+
+def test_one_withdrawal_reads_as_one_line(keyed):
+    text = bybit_watch.digest(
+        [+5.0], 0, 0, 0, 1_000.0, None, None, None, "25.12", withdrawn={"USDC": 999.2}
+    )
+
+    assert "вывод 999.20 USDC" in text.splitlines()
+
+
+def test_the_withdrawal_line_follows_the_taker_share(keyed):
+    text = bybit_watch.digest(
+        pnls=[+5.0],
+        fees=10.0,
+        turnover=1_000.0,
+        taker_share=1.0,
+        depo=1_000.0,
+        opened=900.0,
+        worst=None,
+        best=None,
+        day="25.12",
+        withdrawn={"USDC": 100.0},
+    )
+    lines = text.splitlines()
+
+    assert lines[lines.index("вывод 100.00 USDC") - 1] == "тейкером 100% оборота"
+
+
+def test_a_day_without_a_withdrawal_keeps_quiet_about_it(keyed):
+    text = bybit_watch.digest([+5.0], 0, 0, 0, 1_000.0, None, None, None, "25.12")
+
+    assert not [line for line in text.splitlines() if "вывод" in line]
+
+
+def test_a_coin_without_a_fixed_price_marks_the_opening_deposit(keyed):
+    """BTC cannot be added to dollars, so the opening figure is an estimate."""
+    text = bybit_watch.digest(
+        pnls=[+5.0],
+        fees=0,
+        turnover=0,
+        taker_share=0,
+        depo=1_000.0,
+        opened=995.0,
+        worst=None,
+        best=None,
+        day="25.12",
+        withdrawn={"BTC": 0.01},
+    )
+
+    assert "депозит ~995 → 1,000 (+5)" in text.splitlines()
+
+
 def test_a_quiet_day_says_so_rather_than_printing_zeros(keyed):
     assert bybit_watch.digest([], 0, 0, 0, 1000.0, 1000.0, None, None, "18.10") == (
         "📊 18.10: ни одной закрытой сделки"
@@ -4149,6 +4310,33 @@ def test_the_summary_gathers_the_day_from_the_exchange(keyed):
     assert "тейкером 88% оборота" in text
     assert "лучшая  XAU +76.42" in text
     assert "худшая  HYPE -390.34" in text
+
+
+def test_the_summary_takes_the_withdrawal_off_the_opening_deposit(keyed):
+    """Without this the opening figure is short by what was withdrawn."""
+    import time as _time
+
+    now = int(_time.time() * 1000)
+    earlier = now - 1_000  # the window ends at "now", and its end is exclusive
+    http = FakeHTTP()
+    http.pnl_rows = [{**piece("10.0", "1", "2"), "symbol": "LTCUSDT", "updatedTime": str(now)}]
+    http.equity_rows = [{"totalWalletBalance": "1000.0"}]
+    http.withdraw_rows = [
+        {
+            "withdrawId": "w1",
+            "amount": "500",
+            "coin": "USDC",
+            "status": "success",
+            "withdrawFee": "0.2",
+            "createTime": str(earlier),
+        }
+    ]
+
+    text = asyncio.run(bybit_watch.daily_figures(http))
+
+    # 1,000 now = 1,490.20 this morning + 10 won - 500.20 debited.
+    assert "вывод 500.00 USDC" in text.splitlines()
+    assert "депозит 1,490 → 1,000 (-490)" in text.splitlines()
 
 
 def test_the_summary_ignores_yesterday(keyed):

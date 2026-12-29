@@ -1865,6 +1865,59 @@ def seconds_until(at: str, now: datetime | None = None) -> float:
     return (target - now).total_seconds()
 
 
+# Coins worth a dollar each, so a withdrawal can be taken off the wallet
+# figure without a price lookup.
+STABLES = frozenset({"USDT", "USDC", "DAI", "FDUSD"})
+
+
+async def day_withdrawals(http: httpx.AsyncClient, since: int, until: int) -> list[dict]:
+    """Finished on-chain withdrawals created inside the window.
+
+    `amount` is what left on the chain, and `debited` what the trading
+    account lost: Bybit funds a withdrawal by moving the amount plus the
+    network fee out of UNIFIED first, so the wallet drops by the larger
+    number while the person receives the smaller one.
+    """
+    moves: list[dict] = []
+    cursor = ""
+    while True:
+        params = {"startTime": str(since), "endTime": str(until), "limit": "50"}
+        if cursor:
+            params["cursor"] = cursor
+        result = await _get(http, "/v5/asset/withdraw/query-record", params)
+        rows = result.get("rows") or []
+        for row in rows:
+            created = int(row.get("createTime") or 0)
+            if row.get("status") != "success" or not since <= created < until:
+                continue
+            amount = float(row.get("amount") or 0)
+            moves.append(
+                {
+                    "coin": row.get("coin", ""),
+                    "amount": amount,
+                    "debited": round(amount + float(row.get("withdrawFee") or 0), 8),
+                }
+            )
+        cursor = result.get("nextPageCursor") or ""
+        if not cursor or not rows:
+            return moves
+
+
+def withdrawn_by_coin(moves: list[dict]) -> dict[str, float]:
+    """What left the account, one total per coin."""
+    totals: dict[str, float] = {}
+    for move in moves:
+        totals[move["coin"]] = totals.get(move["coin"], 0.0) + move["amount"]
+    return totals
+
+
+def debited_usd(moves: list[dict]) -> float | None:
+    """Dollars the wallet lost, or None when a coin has no fixed price."""
+    if any(move["coin"] not in STABLES for move in moves):
+        return None
+    return sum(move["debited"] for move in moves)
+
+
 def digest(
     pnls: list[float],
     fees: float,
@@ -1875,6 +1928,7 @@ def digest(
     worst: tuple[str, float] | None,
     best: tuple[str, float] | None,
     day: str,
+    withdrawn: dict[str, float] | None = None,
 ) -> str:
     """The day in one message.
 
@@ -1897,8 +1951,14 @@ def digest(
         lines.append(f"комиссия {_sig2(fees)}${cost} · оборот {turnover:,.0f}$")
     if turnover and taker_share:
         lines.append(f"тейкером {taker_share * 100:.0f}% оборота")
+    if withdrawn:
+        left = " + ".join(f"{total:,.2f} {coin}" for coin, total in sorted(withdrawn.items()))
+        lines.append(f"вывод {left}")
     if opened and depo:
-        lines.append(f"депозит {opened:,.0f} → {depo:,.0f} ({depo - opened:+,.0f})")
+        # A coin that is not a stable has no price here, so the opening
+        # figure could not take that withdrawal off. The tilde says so.
+        about = "~" if any(coin not in STABLES for coin in withdrawn or {}) else ""
+        lines.append(f"депозит {about}{opened:,.0f} → {depo:,.0f} ({depo - opened:+,.0f})")
     if best:
         lines.append(f"лучшая  {best[0]} {_usd(best[1])}")
     if worst:
@@ -1925,7 +1985,11 @@ async def daily_figures(http: httpx.AsyncClient) -> str:
     taken = sum(float(x.get("execValue") or 0) for x in fills if not x.get("isMaker"))
 
     depo = await wallet_balance(http)
-    opened = depo - sum(pnls) if depo else None
+    # Money that left the account is not a loss, so it must be added back
+    # to reach this morning's balance. Without it the opening figure is
+    # short by the withdrawal and the bracket contradicts the wallet.
+    moves = await day_withdrawals(http, since, now_ms)
+    opened = depo - sum(pnls) + (debited_usd(moves) or 0.0) if depo else None
     best = max(by_symbol.items(), key=lambda kv: kv[1]) if by_symbol else None
     worst = min(by_symbol.items(), key=lambda kv: kv[1]) if by_symbol else None
     return digest(
@@ -1938,6 +2002,7 @@ async def daily_figures(http: httpx.AsyncClient) -> str:
         worst,
         best,
         start.strftime("%d.%m"),
+        withdrawn_by_coin(moves),
     )
 
 
