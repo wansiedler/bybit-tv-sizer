@@ -4090,6 +4090,177 @@ def test_the_digest_puts_the_day_in_one_message(keyed):
     ]
 
 
+# --- the week and the month in one message ---------------------------------
+
+
+def test_the_profit_factor_weighs_the_wins_against_the_losses():
+    assert bybit_watch.profit_factor([+300.0, -100.0, +100.0, -100.0]) == pytest.approx(2.0)
+
+
+def test_a_period_without_a_loss_has_no_profit_factor():
+    """Dividing by nothing would print infinity; the caller leaves it out."""
+    assert bybit_watch.profit_factor([+300.0, +100.0]) is None
+    assert bybit_watch.profit_factor([]) is None
+
+
+def test_the_average_trade_splits_the_wins_from_the_losses():
+    win, loss = bybit_watch.average_trade([+300.0, -100.0, +100.0, -300.0])
+
+    assert win == pytest.approx(200.0)
+    assert loss == pytest.approx(-200.0)
+
+
+def test_an_average_needs_a_trade_of_that_kind():
+    assert bybit_watch.average_trade([+5.0]) == (pytest.approx(5.0), None)
+    assert bybit_watch.average_trade([-5.0]) == (None, pytest.approx(-5.0))
+    assert bybit_watch.average_trade([]) == (None, None)
+
+
+def test_the_period_digest_puts_the_week_in_one_message(keyed):
+    import datetime as _dt
+
+    text = bybit_watch.period_digest(
+        pnls=[+3_387.10, -605.38, +161.95],
+        by_day={
+            _dt.date(2026, 12, 22): +3_387.10,
+            _dt.date(2026, 12, 24): -605.38,
+            _dt.date(2026, 12, 28): +161.95,
+        },
+        by_symbol={"BTC": +2_377.98, "BNB": -605.38},
+        fees=109.71,
+        turnover=222_971.0,
+        taker_share=0.91,
+        withdrawn={"USDC": 1_644.51},
+        depo=60_620.0,
+        title="Итог недели 22–28.12",
+        span=7,
+    )
+
+    assert text.splitlines() == [
+        "📈 <b>Итог недели 22–28.12</b>",
+        "сделок 3 · выигрышей 2 (67%)",
+        "PnL <b>+2,943.67</b> (+4.86% депо)",
+        "комиссия 109.71$ (0.18% депо) · оборот 222,971$",
+        "тейкером 91% оборота",
+        "вывод 1,644.51 USDC",
+        "торговал 3 дня из 7",
+        "лучший день 22.12 +3,387.10 · худший 24.12 -605.38",
+        "средняя прибыль +1,774.52 · средний убыток -605.38 · профит-фактор 5.86",
+        "лучшая  BTC +2,377.98",
+        "худшая  BNB -605.38",
+    ]
+
+
+def test_a_period_without_a_trade_says_so(keyed):
+    assert bybit_watch.period_digest(
+        [], {}, {}, 0, 0, 0, {}, 1_000.0, "Итог недели 22–28.12", 7
+    ) == ("📈 Итог недели 22–28.12: ни одной закрытой сделки")
+
+
+def test_the_period_digest_leaves_out_what_it_cannot_say(keyed):
+    """No losses, no withdrawal, no deposit: those lines are not printed."""
+    import datetime as _dt
+
+    text = bybit_watch.period_digest(
+        pnls=[+5.0],
+        by_day={_dt.date(2026, 12, 28): +5.0},
+        by_symbol={"LTC": +5.0},
+        fees=0,
+        turnover=0,
+        taker_share=0,
+        withdrawn={},
+        depo=None,
+        title="Итог месяца 12.2026",
+        span=31,
+    )
+
+    assert text.splitlines() == [
+        "📈 <b>Итог месяца 12.2026</b>",
+        "сделок 1 · выигрышей 1 (100%)",
+        "PnL <b>+5.00</b>",
+        "торговал 1 день из 31",
+        "лучший день 28.12 +5.00 · худший 28.12 +5.00",
+        "средняя прибыль +5.00",
+        "лучшая  LTC +5.00",
+        "худшая  LTC +5.00",
+    ]
+
+
+def test_a_losing_period_has_no_average_win(keyed):
+    import datetime as _dt
+
+    text = bybit_watch.period_digest(
+        pnls=[-10.0, -5.0],
+        by_day={_dt.date(2026, 12, 28): -15.0},
+        by_symbol={"LTC": -15.0},
+        fees=0,
+        turnover=0,
+        taker_share=0,
+        withdrawn={},
+        depo=None,
+        title="Итог недели",
+        span=7,
+    )
+
+    assert "средний убыток -7.50" in text
+    assert "средняя прибыль" not in text
+
+
+def test_a_trade_that_closed_at_zero_is_neither_a_win_nor_a_loss(keyed):
+    """Nothing to average and nothing to divide: the line is left out."""
+    import datetime as _dt
+
+    text = bybit_watch.period_digest(
+        pnls=[0.0],
+        by_day={_dt.date(2026, 12, 28): 0.0},
+        by_symbol={"LTC": 0.0},
+        fees=0,
+        turnover=0,
+        taker_share=0,
+        withdrawn={},
+        depo=None,
+        title="Итог недели",
+        span=7,
+    )
+
+    assert "средн" not in text
+    assert "профит-фактор" not in text
+    assert "сделок 1 · выигрышей 0 (0%)" in text
+
+
+def test_a_span_whose_picture_carried_it_sends_no_text(keyed, monkeypatch):
+    import datetime as _dt
+
+    out = Recorder()
+    day = _dt.datetime(2026, 12, 27, 23, 30)  # a Sunday
+
+    class Frozen(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return day
+
+    async def carried(http, photo, since, until, title, days):
+        return ""
+
+    monkeypatch.setattr(bybit_watch, "datetime", Frozen)
+    monkeypatch.setattr(bybit_watch, "period_report", carried)
+
+    async def photo(caption, png):  # pragma: no cover - the double never draws
+        return True
+
+    asyncio.run(bybit_watch._span_reports(FakeHTTP(), out.send, photo))
+
+    assert out.sent == []
+
+
+@pytest.mark.parametrize(
+    ("count", "word"),
+    [(1, "1 день"), (2, "2 дня"), (4, "4 дня"), (5, "5 дней"), (11, "11 дней"), (21, "21 день")],
+)
+def test_the_day_count_takes_the_right_russian_ending(count, word):
+    assert bybit_watch.days_word(count) == word
+
+
 def _withdrawal(wid, amount, coin="USDC", status="success", fee="0.2", at=None):
     return {
         "withdrawId": wid,
@@ -4380,6 +4551,146 @@ def test_a_log_that_will_not_answer_costs_only_the_fee_line(keyed, caplog):
         assert asyncio.run(bybit_watch._day_fills(Mute(), 0, 1)) == []
 
     assert "no fills for the daily summary" in caplog.text
+
+
+def test_the_week_report_gathers_the_span_and_draws_the_curve(keyed, monkeypatch):
+    import time as _time
+
+    now = int(_time.time() * 1000)
+    http = FakeHTTP()
+    http.pnl_rows = [
+        {**piece("100.0", "1", "2"), "symbol": "BTCUSDT", "updatedTime": str(now - 1_000)},
+        {**piece("-40.0", "1", "2"), "symbol": "BNBUSDT", "updatedTime": str(now - 2_000)},
+    ]
+    http.equity_rows = [{"totalWalletBalance": "1000.0"}]
+    http.exec_rows = [{"execFee": "3.5", "execValue": "500", "isMaker": False}]
+    shots = []
+
+    async def photo(caption, png):
+        shots.append((caption, png))
+        return True
+
+    monkeypatch.setattr(bybit_watch.chart, "equity_curve", lambda *a, **kw: b"png")
+
+    text = asyncio.run(
+        bybit_watch.period_report(http, photo, now - 7 * 86_400_000, now, "Итог недели", 7)
+    )
+
+    assert text == ""  # the picture carried it
+    assert "сделок 2 · выигрышей 1 (50%)" in shots[0][0]
+    assert "лучшая  BTC +100.00" in shots[0][0]
+    assert shots[0][1] == b"png"
+
+
+def test_a_refused_picture_still_leaves_the_figures(keyed, monkeypatch):
+    import time as _time
+
+    now = int(_time.time() * 1000)
+    http = FakeHTTP()
+    http.pnl_rows = [
+        {**piece("100.0", "1", "2"), "symbol": "BTCUSDT", "updatedTime": str(now - 1_000)}
+    ]
+    http.equity_rows = [{"totalWalletBalance": "1000.0"}]
+
+    async def refused(caption, png):
+        return False
+
+    monkeypatch.setattr(bybit_watch.chart, "equity_curve", lambda *a, **kw: b"png")
+
+    text = asyncio.run(
+        bybit_watch.period_report(http, refused, now - 7 * 86_400_000, now, "Итог недели", 7)
+    )
+
+    assert "сделок 1" in text
+
+
+def test_a_curve_that_will_not_draw_costs_only_the_picture(keyed, monkeypatch, caplog):
+    import time as _time
+
+    now = int(_time.time() * 1000)
+    http = FakeHTTP()
+    http.pnl_rows = [
+        {**piece("100.0", "1", "2"), "symbol": "BTCUSDT", "updatedTime": str(now - 1_000)}
+    ]
+
+    def explode(*a, **kw):
+        raise RuntimeError("no pixels")
+
+    monkeypatch.setattr(bybit_watch.chart, "equity_curve", explode)
+
+    async def photo(caption, png):  # pragma: no cover - never reached
+        raise AssertionError("no picture to send")
+
+    with caplog.at_level("ERROR", logger="relay.bybit"):
+        text = asyncio.run(
+            bybit_watch.period_report(http, photo, now - 7 * 86_400_000, now, "Итог недели", 7)
+        )
+
+    assert "сделок 1" in text
+    assert "no equity curve" in caplog.text
+
+
+def test_a_quiet_span_needs_no_picture(keyed, monkeypatch):
+    import time as _time
+
+    now = int(_time.time() * 1000)
+
+    async def photo(caption, png):  # pragma: no cover - never reached
+        raise AssertionError("no picture for an empty span")
+
+    text = asyncio.run(
+        bybit_watch.period_report(FakeHTTP(), photo, now - 7 * 86_400_000, now, "Итог недели", 7)
+    )
+
+    assert text == "📈 Итог недели: ни одной закрытой сделки"
+
+
+@pytest.mark.parametrize(
+    ("when", "weekly", "monthly"),
+    [
+        ("2026-12-27", True, False),  # Sunday closes the week
+        ("2026-12-28", False, False),  # Monday
+        ("2026-12-31", False, True),  # the last day of December is a Thursday
+        ("2027-01-31", True, True),  # a Sunday that is also the month's last day
+    ],
+)
+def test_the_span_reports_follow_the_day(keyed, monkeypatch, when, weekly, monthly):
+    import datetime as _dt
+
+    sent: list[str] = []
+    slept: list[float] = []
+
+    async def once(seconds):
+        if sent or len(slept) > 2:
+            raise asyncio.CancelledError
+        slept.append(seconds)
+
+    day = _dt.datetime.fromisoformat(when + "T23:30:00")
+
+    class Frozen(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return day
+
+    monkeypatch.setattr(bybit_watch.asyncio, "sleep", once)
+    monkeypatch.setattr(bybit_watch, "seconds_until", lambda at, now=None: 3600.0)
+    monkeypatch.setattr(bybit_watch, "datetime", Frozen)
+    monkeypatch.setattr(bybit_watch, "daily_figures", lambda http: _said("📊 день"))
+
+    async def span(http, photo, since, until, title, days):
+        sent.append(title)
+        return title
+
+    monkeypatch.setattr(bybit_watch, "period_report", span)
+
+    async def photo(caption, png):  # pragma: no cover - the double never draws
+        return True
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(bybit_watch.daily_poll(FakeHTTP(), Recorder().send, photo))
+
+    assert any("недели" in title for title in sent) == weekly
+    assert any("месяца" in title for title in sent) == monthly
 
 
 def test_the_summary_goes_out_at_its_hour(keyed, monkeypatch):

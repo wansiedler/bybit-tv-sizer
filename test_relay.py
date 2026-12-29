@@ -74,6 +74,7 @@ class FakeHTTP:
             self.posted.append((media[0].get("caption", ""), len(media), len(files or {})))
         else:
             self.posted.append(data["caption"])
+            self.sent_to.append((data.get("chat_id"), data["caption"]))
         return self._post_response
 
     async def get(self, url, timeout=None):
@@ -260,6 +261,23 @@ def test_send_photo_posts_the_caption_and_accepts(config):
 
     assert ok is True
     assert http.posted == ["💰 entry"]
+
+
+def test_a_photo_can_be_aimed_at_another_chat(config):
+    """The week's equity curve belongs in the journal, not the bot's chat."""
+    http = FakeHTTP()
+
+    asyncio.run(relay.send_photo_via_bot(as_client(http), "📈 неделя", b"png", chat_id="-100777"))
+
+    assert _where(http, "📈 неделя") == ["-100777"]
+
+
+def test_a_photo_without_a_chat_goes_where_the_bot_speaks(config):
+    http = FakeHTTP()
+
+    asyncio.run(relay.send_photo_via_bot(as_client(http), "💰 entry", b"png"))
+
+    assert _where(http, "💰 entry") == [relay.TARGET_CHAT_ID]
 
 
 def test_send_photo_reports_transport_failure(config, caplog):
@@ -1209,8 +1227,11 @@ def test_the_daily_summary_goes_to_its_own_chat(config, split, monkeypatch):
     """Caught by taking the sender the relay hands daily_poll and using it."""
     senders: list[Callable[[str], Coroutine[object, object, bool]]] = []
 
-    async def fake_daily(http, send):
+    shooters: list[Callable[..., Coroutine[object, object, bool]]] = []
+
+    async def fake_daily(http, send, send_photo=None):
         senders.append(send)
+        shooters.append(send_photo)
 
     async def idle(*a, **kw):
         return None
@@ -1228,8 +1249,10 @@ def test_the_daily_summary_goes_to_its_own_chat(config, split, monkeypatch):
     http, _ = _run_relay(monkeypatch, feed)
     assert senders, "the relay never started the daily summary"
     asyncio.run(senders[0]("📊 Итог дня"))
+    asyncio.run(shooters[0]("📈 Итог недели", b"png"))
 
     assert _where(http, "Итог дня") == ["-1006666"]
+    assert _where(http, "Итог недели") == ["-1006666"]
 
 
 def test_the_trading_stays_in_the_main_chat(config, split, monkeypatch):

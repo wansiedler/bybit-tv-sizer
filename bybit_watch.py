@@ -1918,6 +1918,95 @@ def debited_usd(moves: list[dict]) -> float | None:
     return sum(move["debited"] for move in moves)
 
 
+def profit_factor(pnls: list[float]) -> float | None:
+    """Won money over lost money, or None when nothing was lost."""
+    lost = -sum(value for value in pnls if value < 0)
+    if lost <= 0:
+        return None
+    return sum(value for value in pnls if value > 0) / lost
+
+
+def average_trade(pnls: list[float]) -> tuple[float | None, float | None]:
+    """The mean win and the mean loss, each None when it had no trade."""
+    wins = [value for value in pnls if value > 0]
+    losses = [value for value in pnls if value < 0]
+    return (
+        sum(wins) / len(wins) if wins else None,
+        sum(losses) / len(losses) if losses else None,
+    )
+
+
+def days_word(count: int) -> str:
+    """`count` with the Russian ending the number asks for."""
+    last, pair = count % 10, count % 100
+    if last == 1 and pair != 11:
+        return f"{count} день"
+    if 2 <= last <= 4 and not 12 <= pair <= 14:
+        return f"{count} дня"
+    return f"{count} дней"
+
+
+def period_digest(
+    pnls: list[float],
+    by_day: dict,
+    by_symbol: dict[str, float],
+    fees: float,
+    turnover: float,
+    taker_share: float,
+    withdrawn: dict[str, float],
+    depo: float | None,
+    title: str,
+    span: int,
+) -> str:
+    """A week or a month in one message.
+
+    The day lines are what a daily summary can never hold: how many days
+    of the span were traded at all, and which of them carried the result.
+    """
+    if not pnls:
+        return f"📈 {title}: ни одной закрытой сделки"
+    wins = sum(1 for value in pnls if value > 0)
+    total = sum(pnls)
+    share = f" ({total / depo * 100:+.2f}% депо)" if depo else ""
+    lines = [
+        f"📈 <b>{title}</b>",
+        f"сделок {len(pnls)} · выигрышей {wins} ({wins / len(pnls) * 100:.0f}%)",
+        f"PnL <b>{_usd(total)}</b>{share}",
+    ]
+    if fees:
+        cost = f" ({fees / depo * 100:.2f}% депо)" if depo else ""
+        lines.append(f"комиссия {_sig2(fees)}${cost} · оборот {turnover:,.0f}$")
+    if turnover and taker_share:
+        lines.append(f"тейкером {taker_share * 100:.0f}% оборота")
+    if withdrawn:
+        left = " + ".join(f"{total_:,.2f} {coin}" for coin, total_ in sorted(withdrawn.items()))
+        lines.append(f"вывод {left}")
+    lines.append(f"торговал {days_word(len(by_day))} из {span}")
+    # A trade always lands on a day and on a symbol, so both hold something.
+    best_day = max(by_day.items(), key=lambda kv: kv[1])
+    worst_day = min(by_day.items(), key=lambda kv: kv[1])
+    lines.append(
+        f"лучший день {best_day[0]:%d.%m} {_usd(best_day[1])}"
+        f" · худший {worst_day[0]:%d.%m} {_usd(worst_day[1])}"
+    )
+    won, lost = average_trade(pnls)
+    means = []
+    if won is not None:
+        means.append(f"средняя прибыль {_usd(won)}")
+    if lost is not None:
+        means.append(f"средний убыток {_usd(lost)}")
+    factor = profit_factor(pnls)
+    if factor is not None:
+        means.append(f"профит-фактор {factor:.2f}")
+    if means:  # a trade closed at exactly zero is neither a win nor a loss
+        lines.append(" · ".join(means))
+    best = max(by_symbol.items(), key=lambda kv: kv[1])
+    worst = min(by_symbol.items(), key=lambda kv: kv[1])
+    lines.append(f"лучшая  {best[0]} {_usd(best[1])}")
+    lines.append(f"худшая  {worst[0]} {_usd(worst[1])}")
+    return "\n".join(lines)
+
+
 def digest(
     pnls: list[float],
     fees: float,
@@ -2032,7 +2121,92 @@ async def _day_fills(http: httpx.AsyncClient, since: int, until: int) -> list[di
         return out
 
 
-async def daily_poll(http: httpx.AsyncClient, send) -> None:
+async def period_report(
+    http: httpx.AsyncClient,
+    send_photo,
+    since: int,
+    until: int,
+    title: str,
+    span: int,
+) -> str:
+    """A span of days in one message, with the equity curve under it.
+
+    Returns what still has to be sent as text: empty when the picture
+    carried the figures as its caption.
+    """
+    # `span` days back from now always reaches midnight of the first day,
+    # because the report goes out in the evening, not at midnight.
+    rows = [
+        r for r in await closed_history(http, days=span) if since <= int(r["updatedTime"]) < until
+    ]
+    pnls = [float(r.get("closedPnl") or 0) for r in rows]
+    if not pnls:
+        return period_digest([], {}, {}, 0, 0, 0, {}, None, title, span)
+
+    by_day: dict = {}
+    by_symbol: dict[str, float] = {}
+    for row, value in zip(rows, pnls, strict=True):
+        day = datetime.fromtimestamp(int(row.get("updatedTime") or 0) / 1000).date()
+        by_day[day] = by_day.get(day, 0.0) + value
+        name = base_symbol(row["symbol"])
+        by_symbol[name] = by_symbol.get(name, 0.0) + value
+
+    fills = await _day_fills(http, since, until)
+    fees = sum(float(x.get("execFee") or 0) for x in fills)
+    turnover = sum(float(x.get("execValue") or 0) for x in fills)
+    taken = sum(float(x.get("execValue") or 0) for x in fills if not x.get("isMaker"))
+    depo = await wallet_balance(http)
+    moves = await day_withdrawals(http, since, until)
+
+    text = period_digest(
+        pnls,
+        by_day,
+        by_symbol,
+        fees,
+        turnover,
+        taken / turnover if turnover else 0.0,
+        withdrawn_by_coin(moves),
+        depo,
+        title,
+        span,
+    )
+    last = datetime.fromtimestamp((until - 1) / 1000).date()
+    series = [by_day.get(last - timedelta(days=i), 0.0) for i in range(span - 1, -1, -1)]
+    try:
+        png = chart.equity_curve(series, title=title, depo=depo, end=last)
+    # Deliberately broad: the curve is garnish on the figures.
+    except Exception:  # noqa: BLE001
+        log.exception("no equity curve")
+        return text
+    if await send_photo(text, png):
+        return ""
+    return text
+
+
+def _span_bounds(first_day, last_day) -> tuple[int, int]:
+    """Milliseconds covering whole days, the last one included."""
+    since = datetime.combine(first_day, datetime.min.time())
+    until = datetime.combine(last_day + timedelta(days=1), datetime.min.time())
+    return int(since.timestamp() * 1000), int(until.timestamp() * 1000)
+
+
+async def _span_reports(http: httpx.AsyncClient, send, send_photo) -> None:
+    """The week on a Sunday, the month on its last day, after the day."""
+    today = datetime.now().date()
+    spans = []
+    if today.weekday() == 6:
+        monday = today - timedelta(days=6)
+        spans.append((monday, f"Итог недели {monday:%d.%m}–{today:%d.%m}", 7))
+    if (today + timedelta(days=1)).month != today.month:
+        spans.append((today.replace(day=1), f"Итог месяца {today:%m.%Y}", today.day))
+    for first, title, span in spans:
+        since, until = _span_bounds(first, today)
+        text = await period_report(http, send_photo, since, until, title, span)
+        if text:
+            await send(text)
+
+
+async def daily_poll(http: httpx.AsyncClient, send, send_photo=None) -> None:
     """Send the day's summary at DAILY_REPORT_AT, every day."""
     if not DAILY_AT:
         return
@@ -2050,6 +2224,8 @@ async def daily_poll(http: httpx.AsyncClient, send) -> None:
             await asyncio.sleep(left)
         try:
             await send(await daily_figures(http))
+            if send_photo:
+                await _span_reports(http, send, send_photo)
         except asyncio.CancelledError:
             raise
         # Deliberately broad: one failed summary must not end the loop.
